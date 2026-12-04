@@ -306,7 +306,9 @@ def describe(ev):
         text = f"802.1X FAILED: {g('ReasonText')}"
         if root:
             text += f" - {root}"
-        return text + f" (reason {g('ReasonCode')}, EAP {g('EAPReasonCode')}/{g('EAPErrorCode')})", "bad"
+        codes = ", ".join(x for x in (g("ReasonCode") and f"reason {g('ReasonCode')}",
+                                     g("EAPReasonCode") and f"EAP {g('EAPReasonCode')}/{g('EAPErrorCode')}") if x)
+        return text + (f" ({codes})" if codes else ""), "bad"
     if i == 12014:
         return f"802.1X restarted: {g('RestartReason')}", "warn"
     return f"event {i}", "dim"
@@ -342,7 +344,8 @@ class Attempt:
         return next((e for e in self.events if e.id in ids and (after is None or e.time >= after)), None)
 
     def span(self, starts, ends):
-        a = self.first(starts)
+        """Duration of the last try of a phase (after a retry that is the one that counts)."""
+        a = next((e for e in reversed(self.events) if e.id in starts), None)
         b = a and self.first(ends, a.time)
         return (b.time - a.time).total_seconds() if b else None
 
@@ -373,6 +376,8 @@ class Attempt:
         return e.get("Identity") if e else ""
 
     def finish(self, result, reason=""):
+        if result == "OK" and self.result == "FAILED":
+            self.reason = f"worked on retry, first try: {self.reason}"
         self.result, self.done = result, True
         if reason and not self.reason:
             self.reason = reason
@@ -381,6 +386,15 @@ class Attempt:
         self.result = "FAILED"
         if not self.reason:
             self.reason = reason
+
+
+def restarts(cur, ev):
+    """Does this event begin the next roam/re-authentication rather than continue the current one?"""
+    if ev.id == 11000:
+        return True
+    if ev.id in (11003, 11010):
+        return any(e.id in (11003, 11010) for e in cur.events)
+    return ev.id == 12011 and any(e.id == 12011 for e in cur.events)
 
 
 def group_attempts(events):
@@ -395,6 +409,9 @@ def group_attempts(events):
             continue
         key = (ev.guid, ev.conn)
         cur = open_.get(key)
+        if cur and not cur.done and cur.kind != "Connect" and restarts(cur, ev):
+            ok = any(e.id in (11001, 11005, 12012) for e in cur.events)     # e.g. a roam on an open network
+            cur.finish(cur.result or ("OK" if ok else "-"))
         if ev.id == 8000 or cur is None or cur.done:
             if ev.id not in ATTEMPT_START:
                 continue
@@ -1036,10 +1053,13 @@ class CERT_CHAIN_PARA(ctypes.Structure):
     _fields_ = [("cbSize", DWORD), ("RequestedUsage", CERT_USAGE_MATCH)]
 
 
-CHAIN_ERRORS = {0x1: "expired or not yet valid", 0x4: "revoked", 0x8: "bad signature",
-                0x10: "not valid for server authentication", 0x20: "root CA not trusted on this PC",
-                0x40: "revocation status unknown", 0x100: "invalid basic constraints",
-                0x10000: "chain incomplete (intermediate CA missing)", 0x1000000: "revocation server offline"}
+CHAIN_ERRORS = {0x1: "expired or not yet valid", 0x2: "validity periods do not nest", 0x4: "revoked",
+                0x8: "bad signature", 0x10: "not valid for server authentication",
+                0x20: "root CA not trusted on this PC", 0x80: "cyclic chain", 0x100: "invalid extension",
+                0x200: "invalid policy constraints", 0x400: "invalid basic constraints",
+                0x800: "invalid name constraints", 0x10000: "chain incomplete (intermediate CA missing)",
+                0x100000: "weak signature (MD5/SHA-1 or short key)", 0x4000000: "explicitly distrusted",
+                0x8000000: "unsupported critical extension"}
 _crypt = None
 
 
@@ -1139,6 +1159,9 @@ def verify_chain(ders):
             return [f"chain check failed ({ctypes.get_last_error()})"], None
         status = chain.contents.TrustStatus.dwErrorStatus & ~0x40 & ~0x1000000     # no revocation check
         problems = [text for bit, text in CHAIN_ERRORS.items() if status & bit]
+        left = status & ~sum(CHAIN_ERRORS)
+        if left:
+            problems.append(f"chain error 0x{left:x}")
         root = None
         if chain.contents.cChain:
             simple = chain.contents.rgpChain[0].contents
@@ -1360,7 +1383,11 @@ class Monitor:
         try:
             ifaces = self.wlan.interfaces()
         except WlanError as e:
-            self.error = str(e)
+            with self.lock:
+                self.iface, self.conn, self.rssi, self.channel, self.bss = None, None, None, None, []
+            self.error, self.last_bssid = str(e), None
+            self.wlan.close()
+            self.wlan = None        # reopened (with notifications) on the next round
             return
         iface = self.pick_interface(ifaces)
         if iface is None:
@@ -1406,6 +1433,8 @@ class Monitor:
                       if not location else "location permission granted: network names and access points visible",
                       "warn" if not location else "ok")
         bssid = conn["bssid"] if conn else None
+        if conn is None and location:
+            self.last_bssid = None      # a later connection elsewhere is not a roam
         if bssid and self.last_bssid and bssid != self.last_bssid and conn:
             b = next((x for x in self.bss if x["bssid"] == bssid), {})
             where = f", channel {channel}" + (f" ({b['band']} GHz)" if b else "") if channel else ""

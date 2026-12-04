@@ -77,7 +77,7 @@ jobs:
       - name: Smoke test pktmon capture and the helper protocol
         shell: python
         run: |
-          import base64, os, secrets, socket, subprocess, sys, threading, traceback
+          import os, secrets, socket, subprocess, sys, threading, traceback
           sys.path.insert(0, os.getcwd())
           import capture
 
@@ -105,15 +105,22 @@ jobs:
 
               ex = capture.Expert()
               ex.launch()             # the runner is admin: handled in-process
-              assert ex.local is not None
-              ex.call("start", filters=[["-t", "ICMP"]])
-              subprocess.run(["ping", "-n", "3", "-w", "500", "8.8.8.8"], capture_output=True)
-              packets = capture.read_pcapng(base64.b64decode(ex.call("stop")["pcapng"]))
+              assert ex.local is not None and ex.call("ping")["ok"]
               ex.close()
+
+              cap = capture.Capture()     # EAPOL needs WLAN; ICMP shows that recording works
+              cap.start(filters=[("-t", "ICMP")])
+              folder = cap.folder
+              acl = subprocess.run(["icacls", folder], capture_output=True, text=True, errors="replace").stdout
+              assert "Users" not in acl and "Administrators" in acl, acl
+              subprocess.run(["ping", "-n", "3", "-w", "500", "8.8.8.8"], capture_output=True)
+              packets = capture.read_pcapng(cap.stop())
+              cap.close()
               assert packets, "pktmon recorded nothing"
+              assert not os.path.exists(folder), "capture folder left behind"
               left = subprocess.run(["pktmon", "filter", "list"], capture_output=True, text=True, errors="replace")
-              annotate("notice", f"pktmon: {len(packets)} ICMP packets recorded; filters after: "
-                                 f"{left.stdout.strip()[-120:]}")
+              annotate("notice", f"pktmon: {len(packets)} ICMP packets recorded in a private folder; filters "
+                                 f"after: {left.stdout.strip()[-80:]}; acl: {acl.strip()[-200:]}")
           except Exception:
               annotate("error", traceback.format_exc()[-1500:])
               sys.exit(1)

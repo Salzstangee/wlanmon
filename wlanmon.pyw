@@ -22,7 +22,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import urllib.request
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timezone
 from tkinter import filedialog, messagebox
 
 import capture
@@ -701,7 +701,7 @@ class ScreenTable:
     def draw(self):
         c, f = self.canvas, self.app.mono
         width, height = c.winfo_width(), c.winfo_height()
-        key = (tuple(self.rows), self.selected, width, height)
+        key = (tuple(self.rows), self.selected, width, height, self.empty)
         if key == self.key:
             return
         self.key = key
@@ -818,11 +818,13 @@ class App:
         self.capturing = False
         self.busy = False               # a capture or test is running
         self.analysis = None
-        self.profile_name = None
         self.keys = {}                  # what each view showed when last drawn
         self.snap = {}
         self.roots = None               # trusted root CAs, read on first use
         self.pending = None             # action to run once expert mode is on
+        self.launching = False          # waiting for the UAC prompt / the helper
+        self.testing = False            # Test Authentication runs (it stops the capture itself)
+        self.capture_profile = None     # profile the running capture is checked against
         self.flash_until = 0
 
         root.title(APP)
@@ -1095,6 +1097,8 @@ class App:
     # ---- expert mode ---------------------------------------------------------------
 
     def toggle_expert(self):
+        if self.launching:
+            return self.flash("Waiting for the administrator prompt ...")
         if self.expert.active:
             if self.busy:
                 return self.flash("A capture is running - stop it first.")
@@ -1110,10 +1114,13 @@ class App:
                 "which needs administrator rights.\n\n"
                 f"{APP} starts a small helper for that; Windows asks for permission once. "
                 "The window itself keeps running as you.", parent=self.root):
+            self.pending = None
             return
         self.flash("Waiting for the administrator prompt ...")
+        self.launching = True
 
         def done(_):
+            self.launching = False
             self.log("expert mode on: captures and the WLAN report are available", "app")
             self.update_expert()
         self.run(self.expert.launch, done, "Expert Mode")
@@ -1160,7 +1167,7 @@ class App:
         idle = not self.busy
         b["Test Authentication"].config(state="normal" if idle else "disabled")
         b["Start Capture"].config(state="normal" if idle else "disabled")
-        b["Stop and Analyze"].config(state="normal" if self.capturing else "disabled")
+        b["Stop and Analyze"].config(state="normal" if self.capturing and not self.testing else "disabled")
         b["Save for Wireshark..."].config(state="normal" if self.analysis and self.analysis.frames else "disabled")
         self.cap_state.config(text="recording ..." if self.capturing else "working ..." if self.busy else "",
                               fg="#800000")
@@ -1173,6 +1180,7 @@ class App:
             return
         self.busy = self.capturing = True
         self.analysis = None
+        self.capture_profile = (self.snap.get("conn") or {}).get("profile")
         self.tabs.show("Capture")
         put(self.cap_text, [("Capture\n", "head")], clear=True)
         self.cap_log("starting pktmon ...", AMBER)
@@ -1194,22 +1202,23 @@ class App:
         self.update_capture_buttons()
 
     def stop_capture(self):
-        if not self.capturing:
+        if not self.capturing or self.testing:
             return
+        self.capturing = False
         self.cap_log("stopping and converting the capture ...", AMBER)
         self.run_capture(self.finish_capture, self.show_analysis)
 
     def finish_capture(self):
         """Worker: stop pktmon, read and analyze -> Analysis."""
         import base64
-        res = self.expert.call("stop")
+        res = self.expert.call("stop", timeout=300)
         self.capturing = False
         data = base64.b64decode(res["pcapng"])
         packets = capture.read_pcapng(data)
         self.cap_log(f"{len(packets)} packets recorded, analyzing ...", AMBER)
         prof = None
         try:
-            got = self.monitor.profile(self.profile_name)
+            got = self.monitor.profile(self.capture_profile or (self.monitor.conn or {}).get("profile"))
             prof = got[0] if got else None
         except Exception:
             pass
@@ -1222,9 +1231,9 @@ class App:
         if not conn:
             return messagebox.showinfo(APP, "Not connected. Connect to the network once (or use Start "
                                             "Capture and connect by hand).", parent=self.root)
-        self.busy = self.capturing = True
+        self.busy = self.capturing = self.testing = True
         self.analysis = None
-        self.profile_name = conn["profile"]
+        self.capture_profile = conn["profile"]
         self.tabs.show("Capture")
         put(self.cap_text, [("Test Authentication\n", "head")], clear=True)
 
@@ -1235,7 +1244,14 @@ class App:
             self.cap_log(f"reconnecting to {conn['ssid'] or conn['profile']} (profile {conn['profile']}) ...",
                          AMBER)
             t0 = time.time()
-            self.monitor.reconnect()
+            try:
+                self.monitor.reconnect()
+            except Exception:
+                try:
+                    self.expert.call("abort")
+                except Exception:
+                    pass
+                raise
             seen_down, back = False, None
             while time.time() - t0 < 45:
                 time.sleep(0.25)
@@ -1258,7 +1274,7 @@ class App:
         self.run_capture(work, self.show_analysis)
 
     def show_analysis(self, a):
-        self.busy = self.capturing = False
+        self.busy = self.capturing = self.testing = False
         self.analysis = a
         parts = [("\nVerdict\n", "head")]
         for level, text in a.findings:
@@ -1312,7 +1328,7 @@ class App:
         def done(res):
             self.log(f"WLAN report: {res['path']}", "app")
             self.open_uri(res["path"])
-        self.run(lambda: self.expert.call("report"), done, "WLAN Report")
+        self.run(lambda: self.expert.call("report", timeout=420), done, "WLAN Report")
 
     # ---- views -----------------------------------------------------------------------
 
@@ -1325,6 +1341,9 @@ class App:
 
     def ap_rows(self):
         s = self.snap
+        self.ap_table.empty = ("No access points yet - scanning ..." if s.get("location", True) else
+                               "Windows hides the access points: Network > Windows Location Settings, "
+                               "allow desktop apps to access your location.")
         conn = s.get("conn") or {}
         cur_ssid, cur_bssid = conn.get("ssid"), conn.get("bssid")
         bss = s.get("bss") or []
@@ -1358,7 +1377,7 @@ class App:
             if roam:
                 kind = "Roam"
                 detail = detail or f"to {roam[2]}"
-            rows.append((id(a), (a.start.strftime("%m-%d %H:%M:%S"), kind, a.ssid or "-",
+            rows.append((a.events[0].record, (a.start.strftime("%m-%d %H:%M:%S"), kind, a.ssid or "-",
                                  a.result or "...", secs(a.total) if len(a.events) > 1 else "-", secs(a.assoc),
                                  secs(a.onex), secs(a.security), detail), colour))
         return rows
@@ -1367,11 +1386,13 @@ class App:
         return next((r for r in self.snap.get("roams") or [] if abs((r[0] - when).total_seconds()) < 8), None)
 
     def show_attempt(self, key):
-        a = next((x for x in self.snap.get("attempts") or [] if id(x) == key), None)
+        a = next((x for x in self.snap.get("attempts") or [] if x.events[0].record == key), None)
         if not a:
             return
         t0 = a.events[0].time
-        parts = [(f"{a.kind} {a.ssid}  {a.start:%Y-%m-%d %H:%M:%S}  {a.result or 'running'}\n", "head")]
+        roam = self.roam_near(a.start) if a.kind in ("Reauth", "Roam") else None
+        kind = f"Roam {roam[1]} -> {roam[2]}," if roam else a.kind
+        parts = [(f"{kind} {a.ssid}  {a.start:%Y-%m-%d %H:%M:%S}  {a.result or 'running'}\n", "head")]
         if a.reason:
             parts.append((f"{a.reason}\n", RED if a.result == "FAILED" else YELLOW))
         for e in a.events:
@@ -1461,7 +1482,7 @@ class App:
                 except OSError:
                     certs = []
                 parts.append(("\nClient certificates (EAP-TLS / TEAP)\n", "head"))
-                now = datetime.now()
+                now = datetime.now(timezone.utc).replace(tzinfo=None)     # certificate times are UTC
                 if not certs:
                     parts.append(("  none with Client Authentication in the user or computer store\n", RED))
                 for store, c, has_key in certs:
@@ -1478,7 +1499,6 @@ class App:
         parts.append(("\nProfile XML\n", "head"))
         parts.append((xml.strip() + "\n", DIMGREEN))
         put(self.profile_text, parts, clear=True)
-        self.profile_name = name
 
     def draw_connection(self):
         s = self.snap
@@ -1795,12 +1815,13 @@ class App:
             elif kind == "error":
                 self.log(f"{ev[1]}: {ev[2]}", "bad")
                 if ev[1] == "Expert Mode":
+                    self.launching, self.pending = False, None
                     self.update_expert()
                     messagebox.showerror(ev[1], ev[2], parent=self.root)
             elif kind == "caplog":
                 put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  {ev[1]}\n", ev[2])])
             elif kind == "capfail":
-                self.busy = self.capturing = False
+                self.busy = self.capturing = self.testing = False
                 put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  FAILED: {ev[1]}\n", RED)])
                 self.log(f"capture failed: {ev[1]}", "bad")
                 if not self.expert.active:
@@ -1831,7 +1852,8 @@ class App:
         self.draw_graph()
         tab = self.tabs.current
         if tab == "Access Points":
-            key = (self.snap.get("bss_time"), self.v_all.get(), repr(self.snap.get("conn")))
+            key = (self.snap.get("bss_time"), self.v_all.get(), repr(self.snap.get("conn")),
+                   self.snap.get("location"))
             if key != self.keys.get(tab):
                 self.keys[tab] = key
                 self.ap_table.set_rows(self.ap_rows())
@@ -1842,8 +1864,10 @@ class App:
             if key != self.keys.get(tab):
                 self.keys[tab] = key
                 self.att_table.set_rows(self.att_rows())
-                if self.att_table.selected is None and self.att_table.rows:
-                    self.att_table.selected = self.att_table.rows[0][0]
+                keys = [r[0] for r in self.att_table.rows]
+                if self.att_table.selected not in keys:
+                    self.att_table.selected = keys[0] if keys else None
+                if self.att_table.selected is not None:     # new events may extend the shown attempt
                     self.show_attempt(self.att_table.selected)
             else:
                 self.att_table.draw()
@@ -1854,16 +1878,19 @@ class App:
         if time.time() > self.flash_until:
             st["msg"].config(text="Ready" if conn else "Not connected" if s.get("location", True)
                              else "Location permission off - see Network > Windows Location Settings")
-        st["ssid"].config(text=(conn["ssid"] or conn["profile"]) if conn else "not connected")
+        hidden = not conn and not s.get("location", True) and (s.get("iface") or {}).get("state") == 1
+        st["ssid"].config(text=(conn["ssid"] or conn["profile"]) if conn else "(hidden)" if hidden
+                          else "not connected")
         st["signal"].config(text=f"{rssi} dBm" if rssi is not None else "-")
         pings = [p[1] for p in s.get("pings", [])[-10:] if p[1] is not False]
         last = pings[-1] if pings else False
         st["gw"].config(text="gw -" if last is False else f"gw {last} ms" if last is not None else "gw no reply")
         st["clock"].config(text=f"{datetime.now():%H:%M:%S}")
-        title = f"{APP} - {conn['ssid']}  {rssi} dBm" if conn and rssi is not None else f"{APP} - not connected"
+        title = (f"{APP} - {conn['ssid']}  {rssi} dBm" if conn and rssi is not None
+                 else f"{APP} - connected, location permission off" if hidden else f"{APP} - not connected")
         if self.root.title() != title:
             self.root.title(title)
-        alert = not conn or last is None
+        alert = (not conn and not hidden) or last is None
         if self.tray and self.tray_alert != alert:
             self.tray_alert = alert
             self.tray.icon = pixel_image("app", 64, alert=alert)

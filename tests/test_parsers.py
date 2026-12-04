@@ -307,6 +307,50 @@ def test_method_mismatch():
     assert has(a.findings, "bad", "offered PEAP, this PC wants EAP-TLS"), a.findings
 
 
+def test_retry_session_and_odd_frames():
+    """A failed login and Windows' retry in one capture: the second session is parsed on its own."""
+    tail = [(PC, AP, eapol(0, peap(2, 4, record(21, b"\x02\x30")))), (AP, PC, eapol(0, eap(4, 4)))]
+    first = exchange(tail, wrap=dot11)
+    second = [(t + 30, lt, f) for t, lt, f in exchange([(AP, PC, eapol(0, eap(3, 5)))], wrap=dot11)]
+    odd = [(first[-1][0] + 1, 1, ether(AP, PC, eapol(0, bytes([9, 9, 0, 6, 25, 0]))))]   # EAP code 9
+    a = capture.analyze(first + odd + second, now=datetime(2027, 1, 1))
+    assert not any("repeated" in s.text for s in a.steps), [s.text for s in a.steps]
+    assert len(a.server_certs) == 2 and a.result == "Success", (len(a.server_certs), a.result)
+
+
+def test_teap_start_is_not_tls():
+    aid = b"\x11" * 16
+    tlv = struct.pack(">HH", 1, len(aid)) + aid
+    start = bytes([0x20 | 0x10 | 1]) + struct.pack(">I", len(tlv)) + tlv
+    flight = server_flight([SERVER, CA])
+    frames = [(AP, PC, eapol(0, eap(1, 1, 1))), (PC, AP, eapol(0, eap(2, 1, 1, b"anon"))),
+              (AP, PC, eapol(0, eap(1, 2, 55, start))),
+              (PC, AP, eapol(0, eap(2, 2, 55, b"\x01" + record(22, client_hello())))),
+              (AP, PC, eapol(0, eap(1, 3, 55, b"\x01" + flight)))]
+    a = capture.analyze([(1 + i / 100, 1, ether(s, d, p)) for i, (s, d, p) in enumerate(frames)],
+                        now=datetime(2027, 1, 1))
+    assert a.method == "TEAP" and a.tls_version == "TLS 1.2" and len(a.server_certs) == 2, a.findings
+
+
+def test_roams_and_retries_group_apart():
+    base = datetime(2026, 12, 4, 9, 0, 0)
+
+    def ev(rec, ms, eid, **data):
+        stamp = (base + timedelta(milliseconds=ms)).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
+        data = {"DeviceGuid": "{1}", "InterfaceGuid": "{1}", "SSID": "x", "ConnectionId": "0x3", **data}
+        return wlan.parse_event_xml(event_xml(rec, stamp, eid, data))
+    events = [ev(1, 0, 8000), ev(2, 10, 11000), ev(3, 20, 11001), ev(4, 30, 12011),
+              ev(5, 1030, 12013, ReasonText="Explicit EAP failure"), ev(6, 1100, 12011), ev(7, 1500, 12012),
+              ev(8, 1510, 11005), ev(9, 1520, 8001),
+              ev(10, 600000, 11000), ev(11, 600050, 11001),             # roam on an open network: no 11005
+              ev(12, 1200000, 11000), ev(13, 1200040, 11001)]
+    att = wlan.group_attempts(events)
+    assert [a.kind for a in att] == ["Connect", "Roam", "Roam"], [a.kind for a in att]
+    assert att[0].result == "OK" and att[0].reason.startswith("worked on retry"), att[0].reason
+    assert abs(att[0].onex - 0.4) < 0.01, att[0].onex      # the try that worked
+    assert att[1].result == "OK" and att[1].total < 1, (att[1].result, att[1].total)
+
+
 def test_nothing_captured():
     a = capture.analyze([(1.0, 1, b"\xff" * 6 + b"\x00" * 6 + b"\x08\x00" + b"\x45" * 40)])
     assert has(a.findings, "bad", "No EAPOL frames"), a.findings
