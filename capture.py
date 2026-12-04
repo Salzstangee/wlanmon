@@ -368,6 +368,7 @@ def analyze(packets, profile=None, verify=None, now=None):
     proposed = None
     naks = []
     ended = False       # EAP-Success/Failure seen: the next Request/Identity is a new session
+    reached = None      # TLS state of the last earlier session that got that far
     for ts, src, dst, p, _, _ in frames:
         tx = src == pc
         ptype, body = p[1], p[4:]
@@ -377,6 +378,8 @@ def analyze(packets, profile=None, verify=None, now=None):
             a.steps.append(Step(ts, rel, tx, text, level))
 
         if ptype == 1:
+            if tls[True].messages or tls[False].messages:
+                reached = tls
             tls, eap_ids, last_tx = {True: TlsSide(server=True), False: TlsSide(server=False)}, {}, None
             step("EAPOL-Start")
             continue
@@ -405,7 +408,9 @@ def analyze(packets, profile=None, verify=None, now=None):
             continue
         etype, tdata = data[0], data[1:]
         if code == 1 and etype == 1 and (ended or (ident, etype) not in eap_ids):    # a new EAP session
-            tls, eap_ids, proposed, ended = {True: TlsSide(server=True), False: TlsSide(server=False)}, {}, None, False
+            if tls[True].messages or tls[False].messages:
+                reached = tls       # a retry cut off before TLS must not hide what the last one showed
+            tls, eap_ids, ended = {True: TlsSide(server=True), False: TlsSide(server=False)}, {}, False
         if code == 1:
             if (ident, etype) in eap_ids and not tx:
                 step(f"EAP Request {eap_name(etype)} id {ident} repeated (retransmission)", "warn")
@@ -461,6 +466,8 @@ def analyze(packets, profile=None, verify=None, now=None):
 
     # ---- verdict -----------------------------------------------------------------
     f = a.findings
+    if reached and not (tls[True].messages or tls[False].messages):
+        tls = reached
     srv, cli = tls[True], tls[False]
     if a.identity is not None:
         f.append(("info", f"Identity sent in the clear: '{a.identity}'"
@@ -571,8 +578,17 @@ class CaptureError(Exception):
     pass
 
 
+def windows_dir():
+    """C:\\Windows from the API: %SystemRoot% comes from the user's environment, even when elevated."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.kernel32.GetSystemWindowsDirectoryW(buf, 260):
+        return buf.value
+    return r"C:\Windows"
+
+
 def _run(args, timeout=90):
-    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", args[0])
+    exe = os.path.join(windows_dir(), "System32", args[0])
     try:
         p = subprocess.run([exe] + args[1:], capture_output=True, encoding="oem", errors="replace",
                            stdin=subprocess.DEVNULL, timeout=timeout, creationflags=0x08000000)
@@ -604,7 +620,8 @@ def private_folder():
                                                                    ctypes.byref(sd), None):
         raise CaptureError(f"security descriptor failed ({ctypes.get_last_error()})")
     try:
-        base = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")
+        base = os.path.join(windows_dir(), "Temp")
+        sweep(base)
         for _ in range(10):
             path = os.path.join(base, f"WlanMon-{secrets.token_hex(8)}")
             if k32.CreateDirectoryW(path, ctypes.byref(SA(ctypes.sizeof(SA), sd, False))):
@@ -612,6 +629,27 @@ def private_folder():
         raise CaptureError(f"cannot create a capture folder in {base} ({ctypes.get_last_error()})")
     finally:
         k32.LocalFree(sd)
+
+
+NAMES = ("wlanmon-capture.etl", "wlanmon-capture.pcapng")
+
+
+def sweep(base):
+    """Remove capture folders an earlier helper left behind (crash, reboot): our files only, no links."""
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return
+    for d in entries:
+        if not d.name.startswith("WlanMon-") or not d.is_dir(follow_symlinks=False) or os.path.isjunction(d.path):
+            continue
+        try:
+            for f in os.scandir(d.path):
+                if f.name in NAMES and f.is_file(follow_symlinks=False):
+                    os.remove(f.path)
+            os.rmdir(d.path)
+        except OSError:
+            pass
 
 
 class Capture:
@@ -626,11 +664,11 @@ class Capture:
 
     @property
     def etl(self):
-        return os.path.join(self.folder, "wlanmon-capture.etl")
+        return os.path.join(self.folder, NAMES[0])
 
     @property
     def pcap(self):
-        return os.path.join(self.folder, "wlanmon-capture.pcapng")
+        return os.path.join(self.folder, NAMES[1])
 
     def start(self, filters=(("-d", "0x888E"),)):
         if self.running:
@@ -768,13 +806,14 @@ class Expert:
     def __init__(self):
         self.sock = None
         self.local = None
+        self.closing = False    # in-process mode: close once the running request returns
         self.lock = threading.Lock()
         self.reader = None
         self.next_id = 0
 
     @property
     def active(self):
-        return self.local is not None or self.sock is not None
+        return (self.local is not None and not self.closing) or self.sock is not None
 
     def launch(self, wait=120):
         """Blocking; raises CaptureError when the user said no or the helper did not call back."""
@@ -828,7 +867,14 @@ class Expert:
         """Send one request and wait for its answer (blocking; run it in a thread)."""
         with self.lock:
             if self.local is not None:
-                return {"ok": True, **handle(self.local, {"op": op, **args})}
+                if self.closing:
+                    raise CaptureError("expert mode is off")
+                try:
+                    return {"ok": True, **handle(self.local, {"op": op, **args})}
+                finally:
+                    if self.closing:
+                        self.local.close()
+                        self.local, self.closing = None, False
             if self.sock is None:
                 raise CaptureError("expert mode is off")
             self.next_id += 1
@@ -857,11 +903,17 @@ class Expert:
     def close(self):
         """Leave expert mode: stop a running capture and let the helper exit, without waiting for a request."""
         if not self.lock.acquire(timeout=0.5):
-            if self.sock:       # a request is running: closing the socket ends it, the helper cleans up
+            sock = self.sock
+            if sock:            # a request is running: closing the socket ends it, the helper cleans up
                 try:
-                    self.sock.shutdown(socket.SHUT_RDWR)
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+            elif self.local is not None:
+                self.closing = True             # the running request closes it when it returns
+                if self.local.running:          # but no capture keeps running behind our back
+                    self.local.cleanup()
+                return
             self.lock.acquire()
         try:
             if self.local is not None:

@@ -34,7 +34,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "WlanMon"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/wlanmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
@@ -359,6 +359,17 @@ def latest_release():
     return url.rstrip("/").rsplit("/", 1)[1]
 
 
+def _retry(action, tries=20):
+    """A virus scanner may hold a fresh exe open for a moment: retry briefly before giving up."""
+    for i in range(tries):
+        try:
+            return action()
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.25)
+
+
 def install_update(new_file, exe=sys.executable):
     """Put the downloaded exe in place of the running one, which Windows lets us rename but not
     overwrite: ours steps aside as <exe>.old. No helper cmd script, Defender took that for a trojan."""
@@ -367,11 +378,11 @@ def install_update(new_file, exe=sys.executable):
         os.remove(old)      # a leftover the last update could not delete
     except FileNotFoundError:
         pass
-    os.replace(exe, old)
+    _retry(lambda: os.replace(exe, old))
     try:
-        os.replace(new_file, exe)
+        _retry(lambda: os.replace(new_file, exe))
     except OSError:
-        os.replace(old, exe)
+        _retry(lambda: os.replace(old, exe))
         raise
 
 

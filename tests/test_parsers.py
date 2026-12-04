@@ -351,6 +351,55 @@ def test_roams_and_retries_group_apart():
     assert att[1].result == "OK" and att[1].total < 1, (att[1].result, att[1].total)
 
 
+def test_failed_session_evidence_survives_a_cut_off_retry():
+    tail = [(PC, AP, eapol(0, peap(2, 4, record(21, b"\x02\x30")))), (AP, PC, eapol(0, eap(4, 4)))]
+    frames = exchange(tail, wrap=dot11)
+    frames.append((frames[-1][0] + 1, 1, ether(AP, PC, eapol(0, eap(1, 9, 1)))))     # retry, capture ends
+    a = capture.analyze(frames, now=datetime(2027, 1, 1))
+    assert has(a.findings, "bad", "unknown_ca: this PC does not trust"), a.findings
+    assert len(a.server_certs) == 2, len(a.server_certs)
+
+
+def test_secure_roam_without_result_is_not_ok():
+    base = datetime(2026, 12, 4, 9, 0, 0)
+
+    def ev(rec, ms, eid):
+        stamp = (base + timedelta(milliseconds=ms)).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
+        return wlan.parse_event_xml(event_xml(rec, stamp, eid, {"DeviceGuid": "{1}", "ConnectionId": "0x3"}))
+    att = wlan.group_attempts([ev(1, 0, 11000), ev(2, 30, 11001), ev(3, 31, 11010), ev(4, 40, 12011),
+                               ev(5, 60000, 11000)])
+    assert att[0].result != "OK", att[0].result
+
+
+def test_leaving_expert_mode_does_not_wait():
+    import threading
+    import time
+
+    class SlowCapture:
+        running = False
+        closed = False
+
+        def stop(self):
+            time.sleep(1.5)
+            return b""
+
+        def cleanup(self):
+            self.running = False
+
+        def close(self):
+            self.closed = True
+    ex = capture.Expert()
+    cap = ex.local = SlowCapture()
+    t = threading.Thread(target=lambda: ex.call("stop"))
+    t.start()
+    time.sleep(0.1)
+    t0 = time.time()
+    ex.close()
+    assert time.time() - t0 < 1.0 and not ex.active, "close() waited for the request"
+    t.join()
+    assert cap.closed and ex.local is None
+
+
 def test_nothing_captured():
     a = capture.analyze([(1.0, 1, b"\xff" * 6 + b"\x00" * 6 + b"\x08\x00" + b"\x45" * 40)])
     assert has(a.findings, "bad", "No EAPOL frames"), a.findings

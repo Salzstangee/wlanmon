@@ -410,7 +410,9 @@ def group_attempts(events):
         key = (ev.guid, ev.conn)
         cur = open_.get(key)
         if cur and not cur.done and cur.kind != "Connect" and restarts(cur, ev):
-            ok = any(e.id in (11001, 11005, 12012) for e in cur.events)     # e.g. a roam on an open network
+            secure = any(e.id in (11003, 11010, 12011) for e in cur.events)
+            ok = any(e.id in (11005, 12012) for e in cur.events) or (     # a roam on an open network has
+                not secure and any(e.id == 11001 for e in cur.events))   # nothing after the association
             cur.finish(cur.result or ("OK" if ok else "-"))
         if ev.id == 8000 or cur is None or cur.done:
             if ev.id not in ATTEMPT_START:
