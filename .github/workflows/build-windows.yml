@@ -1,0 +1,323 @@
+name: Build WlanMon.exe
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP: WlanMon
+  SRC: wlanmon.pyw
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check that the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python
+        run: |
+          import os, re, sys
+          tag = os.environ["GITHUB_REF_NAME"][1:]
+          version = re.search(r'^VERSION = "([^"]+)"', open(os.environ["SRC"]).read(), re.M).group(1)
+          if tag != version:    # else the new exe would offer itself as an update forever
+              print(f"::error::tag v{tag} but VERSION = {version} in {os.environ['SRC']}")
+              sys.exit(1)
+      - run: pip install pyinstaller pystray pillow
+      - name: Run the parser tests
+        run: python tests/test_parsers.py
+      - name: Smoke test the Windows APIs
+        shell: python
+        run: |
+          import base64, ctypes, os, sys
+          sys.path[:0] = [os.getcwd(), os.path.join(os.getcwd(), "tests")]
+          import wlan
+          from certs import CA_B64, SERVER_B64
+
+          def annotate(level, msg):     # annotations are readable through the API, logs are not
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          try:
+              w = wlan.Wlan()
+              annotate("notice", f"WLAN API: {len(w.interfaces())} interface(s)")
+          except wlan.WlanError as e:
+              annotate("notice", f"WLAN API not usable here, as expected on a server: {e}")
+          try:
+              events = wlan.EventLog().history()
+              annotate("notice", f"WLAN event log: {len(events)} events")
+          except (OSError, wlan.WlanError) as e:
+              annotate("notice", f"WLAN event log not readable here: {e}")
+          roots = wlan.trusted_roots()
+          assert len(roots) > 5, len(roots)
+          wlan.client_certs()
+          problems, root = wlan.verify_chain([base64.b64decode(SERVER_B64), base64.b64decode(CA_B64)])
+          assert any("not trusted" in p for p in problems), problems
+          size = ctypes.c_ulong(0)
+          iph = ctypes.WinDLL("iphlpapi.dll")
+          iph.GetAdaptersInfo(None, ctypes.byref(size))
+          buf = ctypes.create_string_buffer(size.value)
+          assert iph.GetAdaptersInfo(buf, ctypes.byref(size)) == 0
+          node, ip = ctypes.cast(buf, ctypes.POINTER(wlan.IP_ADAPTER_INFO)), None
+          while node and not (ip and ip["addrs"]):     # the first adapter with an address
+              ip = wlan.ip_info(node.contents.AdapterName.decode())
+              node = node.contents.Next
+          assert ip and ip["addrs"], ip
+          assert wlan.echo("127.0.0.1") is not None and wlan.echo("192.0.2.1", 0.5) is None
+          annotate("notice", f"roots {len(roots)}, chain check: {problems}, adapter {ip['addrs']} gw {ip['gateways']}, "
+                             f"admin {wlan.is_admin()}")
+      - name: Smoke test pktmon capture and the helper protocol
+        shell: python
+        run: |
+          import base64, os, secrets, socket, subprocess, sys, threading, traceback
+          sys.path.insert(0, os.getcwd())
+          import capture
+
+          def annotate(level, msg):
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          try:
+              srv = socket.socket()
+              srv.bind(("127.0.0.1", 0))
+              srv.listen(1)
+              token = secrets.token_hex(8)
+              t = threading.Thread(target=capture.helper_main, args=(srv.getsockname()[1], token), daemon=True)
+              t.start()
+              conn, _ = srv.accept()
+              lines = capture._lines(conn)
+              assert next(lines)["hello"] == token
+              capture._send(conn, {"op": "ping", "id": 1})
+              assert next(lines) == {"id": 1, "ok": True}
+              capture._send(conn, {"op": "nonsense", "id": 2})
+              assert next(lines)["ok"] is False
+              capture._send(conn, {"op": "quit"})
+              t.join(10)
+              assert not t.is_alive(), "helper did not quit"
+
+              ex = capture.Expert()
+              ex.launch()             # the runner is admin: handled in-process
+              assert ex.local is not None
+              ex.call("start", filters=[["-t", "ICMP"]])
+              subprocess.run(["ping", "-n", "3", "-w", "500", "8.8.8.8"], capture_output=True)
+              packets = capture.read_pcapng(base64.b64decode(ex.call("stop")["pcapng"]))
+              ex.close()
+              assert packets, "pktmon recorded nothing"
+              left = subprocess.run(["pktmon", "filter", "list"], capture_output=True, text=True, errors="replace")
+              annotate("notice", f"pktmon: {len(packets)} ICMP packets recorded; filters after: "
+                                 f"{left.stdout.strip()[-120:]}")
+          except Exception:
+              annotate("error", traceback.format_exc()[-1500:])
+              sys.exit(1)
+      - name: Smoke test the window with a real Tk
+        shell: python
+        run: |
+          import importlib.machinery, importlib.util, os, sys, tempfile, time, tkinter as tk, traceback
+          sys.path.insert(0, os.getcwd())
+          os.environ["USERPROFILE"] = tempfile.mkdtemp()      # own settings, not the exe test's
+
+          def annotate(level, msg):
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          try:
+              loader = importlib.machinery.SourceFileLoader("gui", os.environ["SRC"])
+              gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("gui", loader))
+              loader.exec_module(gui)
+              gui.pystray = None
+              errors = []
+              root = tk.Tk()
+              root.report_callback_exception = lambda *exc: errors.append(exc)
+              app = gui.App(root)
+
+              def run(secs):
+                  end = time.time() + secs
+                  while time.time() < end:
+                      root.update()
+                      time.sleep(0.01)
+
+              run(4)
+              for tab in ("Connections", "Profile", "Capture", "Access Points"):
+                  app.tabs.show(tab)
+                  run(1)
+              root.withdraw()
+              run(0.5)
+              graph = app.keys.get("graph")
+              run(2.5)
+              assert app.keys.get("graph") == graph, "graph drawn while withdrawn"
+              root.deiconify()
+              run(1.5)
+              assert app.root.title().startswith("WlanMon"), app.root.title()
+              assert not errors, "".join(traceback.format_exception(*errors[0]))
+              annotate("notice", f"window ok: status '{app.status['msg'].cget('text')}', title '{app.root.title()}'")
+              app.quit()
+          except Exception:
+              annotate("error", traceback.format_exc()[-1500:])
+              os._exit(1)
+          os._exit(0)
+      - run: python ${{ env.SRC }} --write-ico app.ico
+      - run: pyinstaller --onefile --windowed --name ${{ env.APP }} --icon app.ico --hidden-import pystray._win32 ${{ env.SRC }}
+      - name: Smoke test the exe, also as restarted by an update
+        shell: python
+        run: |
+          import importlib.machinery, importlib.util, json, os, socket, subprocess, sys, time, traceback
+          sys.path.insert(0, os.getcwd())
+          exe = os.path.abspath(rf"dist\{os.environ['APP']}.exe")
+
+          def annotate(level, msg):     # annotations are readable through the API, logs are not
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          def launch(cmd, env, wait=45):
+              """Start the app; (answers on its single-instance port, still running, stderr)."""
+              p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True, errors="replace")
+              ok, end = False, time.time() + wait
+              while not ok and time.time() < end and p.poll() is None:
+                  try:
+                      with socket.create_connection(("127.0.0.1", gui.INSTANCE_PORT), timeout=2) as c:
+                          c.sendall(gui.SHOW_MSG + b"\n")
+                          ok = c.recv(16).startswith(b"ok")
+                  except OSError:
+                      time.sleep(1)
+              alive = p.poll() is None
+              subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+              err = p.communicate()[1][-1500:]
+              time.sleep(3)
+              return ok, alive, err
+
+          try:
+              loader = importlib.machinery.SourceFileLoader("gui", os.environ["SRC"])
+              gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("gui", loader))
+              loader.exec_module(gui)
+              ok, alive, err = launch([exe], dict(os.environ))
+              if not ok:
+                  _, _, src_err = launch([sys.executable, os.environ["SRC"]], dict(os.environ), 30)
+                  annotate("error", f"{exe} did not answer (alive={alive}).\nFrom source: {src_err or 'no output'}")
+                  sys.exit(1)
+              # what a running onefile exe hands to everything it starts, dumped by a probe exe
+              with open("probe.py", "w") as fh:
+                  fh.write("import json, os\n"
+                           "print(json.dumps({k: v for k, v in os.environ.items() if k.startswith('_PYI')}))\n")
+              subprocess.run(["pyinstaller", "--onefile", "--distpath", "probe", "--workpath", "probe/build",
+                              "--specpath", "probe", "probe.py"], check=True, capture_output=True)
+              inherited = json.loads(subprocess.run([r"probe\probe.exe"], capture_output=True, text=True,
+                                                    check=True).stdout)
+              inherited["_PYI_ARCHIVE_FILE"] = exe      # after an update the new exe has the old one's path
+              ok, _, _ = launch([exe], dict(os.environ, **inherited))
+              annotate("notice", f"restart with inherited {sorted(inherited)}: {'starts' if ok else 'fails'}")
+              os.environ.update(inherited)
+              ok, alive, _ = launch([exe], gui.clean_env())
+              annotate("notice" if ok else "error", f"restart with clean_env(): {'starts' if ok else 'fails'}")
+              sys.exit(0 if ok else 1)
+          except Exception:
+              annotate("error", traceback.format_exc()[-1500:])
+              sys.exit(1)
+      - name: Smoke test the exe as expert helper
+        shell: python
+        run: |
+          import os, secrets, socket, subprocess, sys, traceback
+          sys.path.insert(0, os.getcwd())
+          import capture
+
+          def annotate(level, msg):
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          try:
+              srv = socket.socket()
+              srv.bind(("127.0.0.1", 0))
+              srv.listen(1)
+              srv.settimeout(60)
+              token = secrets.token_hex(8)
+              p = subprocess.Popen([os.path.abspath(rf"dist\{os.environ['APP']}.exe"), "--helper",
+                                    str(srv.getsockname()[1]), token])
+              conn, _ = srv.accept()
+              lines = capture._lines(conn)
+              assert next(lines)["hello"] == token
+              capture._send(conn, {"op": "ping", "id": 7})
+              assert next(lines) == {"id": 7, "ok": True}
+              capture._send(conn, {"op": "quit"})
+              p.wait(30)
+              annotate("notice", f"exe helper answered and quit (exit {p.returncode})")
+          except Exception:
+              annotate("error", traceback.format_exc()[-1500:])
+              sys.exit(1)
+      - name: Smoke test the self-update swap and restart
+        shell: python
+        run: |
+          import importlib.machinery, importlib.util, os, shutil, socket, subprocess, sys, tempfile, time, traceback
+          import tkinter as tk
+          sys.path.insert(0, os.getcwd())
+          os.environ["USERPROFILE"] = tempfile.mkdtemp()      # settings of a fresh user
+
+          def annotate(level, msg):     # annotations are readable through the API, logs are not
+              msg = str(msg).encode("ascii", "replace").decode()
+              print(f"::{level}::" + msg.replace("%", "%25").replace("\n", "%0A"), flush=True)
+
+          def answers(wait=45):
+              end = time.time() + wait
+              while time.time() < end:
+                  try:
+                      with socket.create_connection(("127.0.0.1", gui.INSTANCE_PORT), timeout=2) as c:
+                          c.sendall(gui.SHOW_MSG + b"\n")
+                          if c.recv(16).startswith(b"ok"):
+                              return True
+                  except OSError:
+                      time.sleep(1)
+              return False
+
+          def kill(pid=None):
+              target = ["/PID", str(pid)] if pid else ["/IM", os.environ["APP"] + ".exe"]
+              subprocess.run(["taskkill", "/F", "/T"] + target, capture_output=True)
+              time.sleep(3)
+
+          try:
+              loader = importlib.machinery.SourceFileLoader("gui", os.environ["SRC"])
+              gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("gui", loader))
+              loader.exec_module(gui)
+              exe = os.path.join(tempfile.mkdtemp(), os.environ["APP"] + ".exe")
+              shutil.copy(rf"dist\{os.environ['APP']}.exe", exe)
+              shutil.copy(rf"dist\{os.environ['APP']}.exe", exe + ".new")
+              running = subprocess.Popen([exe], env=gui.clean_env())
+              assert answers(), "exe in the test folder did not start"
+              gui.install_update(exe + ".new", exe)        # what Update Now does, with the exe running
+              assert os.path.exists(exe + ".old") and not os.path.exists(exe + ".new"), os.listdir(os.path.dirname(exe))
+              kill(running.pid)
+
+              # the hand-over of App.restart(), with this process as the old app
+              gui.pystray = None
+              server = gui.claim_instance()
+              assert server, "single-instance port is not free"
+              root = tk.Tk()
+              app = gui.App(root, server)
+              sys.executable = exe
+              app.restart()
+              ok = answers()
+              end = time.time() + 15
+              while os.path.exists(exe + ".old") and time.time() < end:
+                  time.sleep(0.5)
+              dropped = not os.path.exists(exe + ".old")
+              kill()
+              annotate("notice" if ok and dropped else "error",
+                       f"self-update: swap while running ok; restart with --updated "
+                       f"{'answers' if ok else 'does not answer'}; .old {'deleted' if dropped else 'left behind'}")
+              os._exit(0 if ok and dropped else 1)
+          except Exception:
+              annotate("error", traceback.format_exc()[-1500:])
+              os._exit(1)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP }}
+          path: dist/${{ env.APP }}.exe
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ env.APP }}.exe
