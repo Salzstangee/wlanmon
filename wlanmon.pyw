@@ -302,6 +302,15 @@ def led(canvas, x, y, text, h, colour):
             canvas.create_polygon(pts, fill=colour if seg in lit else LED_OFF, outline="")
 
 
+def label(canvas, x, y, text, anchor, colour, font):
+    """Canvas text on a black patch, so grid and graph lines never run through it."""
+    item = canvas.create_text(x, y, text=text, anchor=anchor, font=font, fill=colour)
+    x0, y0, x1, y1 = canvas.bbox(item)
+    canvas.create_rectangle(x0 - 2, y0, x1 + 2, y1, fill=SCREEN, outline="")
+    canvas.tag_raise(item)
+    return item
+
+
 def bevel(canvas, x0, y0, x1, y1, sunken=False):
     """Classic two-tone 3D border, the way Win9x draws a button face."""
     tl, br = (SHADOW, HILITE) if sunken else (HILITE, DARK)
@@ -347,6 +356,13 @@ def autostart_get():
             return winreg.QueryValueEx(key, APP)[0]
     except OSError:
         return None
+
+
+def autostart_stale(entry):
+    """A Run entry that starts a file which is gone: the exe was moved. One that still works, like
+    that of an installed copy while another copy runs (a download, a test), is left alone."""
+    paths = entry.split('"')[1::2] if entry else []
+    return entry != launch_command() and any(not os.path.exists(p) for p in paths)
 
 
 def autostart_set(on):
@@ -895,18 +911,36 @@ class ScreenTable:
         h.xview_moveto(c.xview()[0])
 
 
-def screen_text(app, parent, height=6):
-    """Black read-only text box with the phosphor colours as tags."""
+def screen_text(app, parent, height=6, follow=False):
+    """Black read-only text box with the phosphor colours as tags; shows whole lines only.
+
+    follow: while the box shows its newest line, it keeps showing it when the window resizes.
+    """
     wrap = tk.Frame(parent, bd=2, relief="sunken")
     t = tk.Text(wrap, bg=SCREEN, fg=GREEN, font=app.small_mono, bd=0, highlightthickness=0, height=height,
                 wrap="word", cursor="arrow", state="disabled", padx=6, pady=4, selectbackground=NAVY,
                 selectforeground=AMBER, spacing1=1, spacing2=1)
     sb = tk.Scrollbar(wrap, orient="vertical", command=t.yview)
-    t.configure(yscrollcommand=sb.set)
+    t.at_end = True
+
+    def scrolled(first, last):
+        t.at_end = float(last) >= 1.0
+        sb.set(first, last)
+
+    def resized(event):     # Tk never scrolls past the end: pad so that the top line is never cut
+        inner = event.height - 2 * (int(t.cget("bd")) + int(t.cget("highlightthickness"))) - 8
+        pady = 4 + (inner % (app.small_mono.metrics("linespace") + 1)) // 2
+        if int(t.cget("pady")) != pady:
+            t.configure(pady=pady)
+        if follow and t.at_end:
+            t.see("end")
+
+    t.configure(yscrollcommand=scrolled)
     sb.pack(side="right", fill="y")
     t.pack(side="left", fill="both", expand=True)
     t.indent_px = app.small_mono.measure("0")
     t.tag_configure("head", foreground=AMBER, font=app.mono, spacing1=2, spacing3=2)
+    t.bind("<Configure>", resized)
     t.bind("<Control-c>", lambda e: app.root.clipboard_append(t.get("sel.first", "sel.last"))
            if t.tag_ranges("sel") else None)
     return wrap, t
@@ -1088,7 +1122,7 @@ class App:
         if server:
             threading.Thread(target=self.listen, daemon=True).start()
         self.start_tray()
-        if st["autostart"] and autostart_get() != launch_command():
+        if st["autostart"] and autostart_stale(autostart_get()):
             autostart_set(True)     # exe was moved: point the Run entry at the new path
             self.log("autostart entry updated to this program's location", "app")
         if "--autostart" in sys.argv and st["start_minimized"] and self.tray:
@@ -1291,8 +1325,7 @@ class App:
         pane.add(self.tabs.frame, minsize=160, height=330, stretch="always")
 
         lbox = tk.LabelFrame(pane, text=" Event Log ", bg=FACE, bd=2, relief="groove")
-        lwrap, self.logbox = screen_text(self, lbox)
-        self.logbox.bind("<Configure>", self.fit_log)
+        lwrap, self.logbox = screen_text(self, lbox, follow=True)
         lwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         pane.add(lbox, minsize=80, height=150, stretch="always")
         self.capture_intro()
@@ -1865,12 +1898,6 @@ class App:
         def Y(dbm):
             return y0 + (-30 - max(-90, min(-30, dbm))) / 60 * (y1 - y0)
 
-        def label(x, y, text, anchor, colour):      # on black, so lines never run through text
-            item = c.create_text(x, y, text=text, anchor=anchor, font=f, fill=colour)
-            bx0, by0, bx1, by1 = c.bbox(item)
-            c.create_rectangle(bx0 - 2, by0, bx1 + 2, by1, fill=SCREEN, outline="")
-            c.tag_raise(item)
-
         colour = signal_colour(rssi)
         text = str(rssi) if rssi is not None else "--"
         lx = w - 12 - led_width(text, digit_h)
@@ -1910,7 +1937,7 @@ class App:
             c.create_line(x, y0, x, by, fill=AMBER, dash=(1, 2))
             if x - last_label > f.measure("roam") + 8:
                 right = x + f.measure("roam") + 6 < x1
-                label(x + 3 if right else x - 3, y0 + 1, "roam", "nw" if right else "ne", AMBER)
+                label(c, x + 3 if right else x - 3, y0 + 1, "roam", "nw" if right else "ne", AMBER, f)
                 last_label = x
         c.create_text(x0 - 6, by - band // 2, text="gw", anchor="e", font=f, fill=DIMGREEN)
         c.create_line(x0, by, x1, by, fill="#003000")
@@ -2063,16 +2090,6 @@ class App:
             t.delete("1.0", f"{lines - LOG_LINES + 1}.0")
         t.see("end")
         t.configure(state="disabled")
-
-    def fit_log(self, event):
-        """Pad the log so that it shows whole lines only, also when it follows the newest entry."""
-        t = self.logbox
-        line = self.small_mono.metrics("linespace") + int(t.cget("spacing1"))
-        inner = event.height - 2 * (int(t.cget("bd")) + int(t.cget("highlightthickness"))) - 8
-        pady = 4 + (inner % line) // 2
-        if int(t.cget("pady")) != pady:
-            t.configure(pady=pady)
-        t.see("end")
 
     def clear_log(self):
         self.logbox.configure(state="normal")

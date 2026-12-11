@@ -25,6 +25,9 @@ loader = importlib.machinery.SourceFileLoader("gui", os.path.join(HERE, "..", "w
 gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("gui", loader))
 loader.exec_module(gui)
 gui.pystray = None
+# never touch the real HKCU Run entry: the app would point it at this script
+gui.autostart_get = lambda: None
+gui.autostart_set = lambda on: None
 
 
 def ap(ssid, bssid, name, ch, rssi, sec, std, clients, util, width=80, k=True, v=True, r=True, pmf="capable"):
