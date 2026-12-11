@@ -183,8 +183,7 @@ def main(out):
     app.tabs.show("Connections")
     run(0.5)
     failed = next(r for r in app.att_table.rows if r[1][3] == "FAILED")
-    app.att_table.selected = failed[0]
-    app.show_attempt(failed[0])
+    app.att_table.select(failed[0])
     shot("wlanmon-connections.png")
     tail = [(tp.PC, tp.AP, tp.eapol(0, tp.peap(2, 4, tp.record(21, b"\x02\x30")))),
             (tp.AP, tp.PC, tp.eapol(0, tp.eap(4, 4)))]
@@ -197,7 +196,7 @@ def main(out):
                  "no connection after 45 s - analyzing what was recorded"):
         gui.put(app.cap_text, [(f"{datetime.now():%H:%M:%S}  {text}\n", gui.AMBER)])
     app.show_analysis(analysis)
-    app.status["mode"].config(text="EXPERT", fg="#800000")
+    app.set_status("mode", "Expert", fg="#800000", font=app.ui_bold)
     shot("wlanmon-capture.png")
     app.quit()
     os.remove(gui.SETTINGS_FILE)

@@ -16,6 +16,7 @@ import queue
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -34,7 +35,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "WlanMon"
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/wlanmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
@@ -44,6 +45,9 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULTS = {"autostart": False, "start_minimized": True, "close_to_tray": False,
             "check_updates": True, "on_top": False, "all_networks": True}
 REFRESH_MS = 250        # UI poll rate
+CONN_ROWS = 8           # lines of the connection box, each of its two columns
+CONN_VALUE = 44         # longer values wrap onto the next line of the box
+GRAPH_MIN = 40          # characters the signal graph keeps next to the connection box
 LOG_LINES = 1000        # event log length
 GRAPH_SECONDS = 300     # signal graph width
 
@@ -53,6 +57,7 @@ SHADOW = "#808080"
 HILITE = "#ffffff"
 DARK = "#000000"
 NAVY = "#000080"
+CHECKED = "#e0e0e0"     # face of a switched-on toolbar button (Win9x dithers white into the grey)
 # "phosphor" display palette: green = fine, red = problem, amber = app messages, yellow = warning
 SCREEN = "#000000"
 GREEN = "#00ff00"
@@ -249,6 +254,54 @@ def pick_font(root, candidates, size, weight="normal"):
     return tkfont.Font(root=root, family=candidates[-1], size=size, weight=weight)
 
 
+LED_SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg", "5": "acdfg",
+                "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg"}
+LED_OFF = "#0a1a0a"     # unlit segments glow faintly, like a real LED display
+
+
+def led_cells(text, h):
+    """(char, x offset, width) per character: digits are h/2 wide, the minus sign narrower."""
+    w, t = h // 2, max(2, h // 11)
+    x, out = 0, []
+    for ch in text:
+        cw = int(w * 0.7) if ch == "-" else w
+        out.append((ch, x, cw))
+        x += cw + 2 * t
+    return out
+
+
+def led_width(text, h):
+    ch, x, w = led_cells(text, h)[-1]
+    return x + w
+
+
+def led(canvas, x, y, text, h, colour):
+    """Seven-segment digits and a minus sign, h pixels tall, from the top-left corner x, y."""
+    t = max(2, h // 11)
+    ht, g = t / 2, max(1, t // 3)
+
+    def horiz(xl, xr, yc):
+        return (xl + ht + g, yc, xl + t + g, yc - ht, xr - t - g, yc - ht, xr - ht - g, yc,
+                xr - t - g, yc + ht, xl + t + g, yc + ht)
+
+    def vert(xc, yt, yb):
+        return (xc, yt + ht + g, xc + ht, yt + t + g, xc + ht, yb - t - g, xc, yb - ht - g,
+                xc - ht, yb - t - g, xc - ht, yt + t + g)
+
+    mid = y + h / 2
+    for ch, dx, w in led_cells(text, h):
+        x0 = x + dx
+        if ch == "-":       # a sign, not a digit: no unlit segments around it
+            canvas.create_polygon(horiz(x0 - t - g, x0 + w + t + g, mid), fill=colour, outline="")
+            continue
+        shapes = {"a": horiz(x0, x0 + w, y + ht), "g": horiz(x0, x0 + w, mid), "d": horiz(x0, x0 + w, y + h - ht),
+                  "f": vert(x0 + ht, y, mid), "b": vert(x0 + w - ht, y, mid),
+                  "e": vert(x0 + ht, mid, y + h), "c": vert(x0 + w - ht, mid, y + h)}
+        lit = LED_SEGMENTS.get(ch, "")
+        for seg, pts in shapes.items():
+            canvas.create_polygon(pts, fill=colour if seg in lit else LED_OFF, outline="")
+
+
 def bevel(canvas, x0, y0, x1, y1, sunken=False):
     """Classic two-tone 3D border, the way Win9x draws a button face."""
     tl, br = (SHADOW, HILITE) if sunken else (HILITE, DARK)
@@ -415,22 +468,49 @@ def drop_old_exe(exe=sys.executable, tries=40):
 # ---- widgets -------------------------------------------------------------------
 
 class ToolButton(tk.Label):
-    """Flat toolbar button that pops up on hover and sinks on click (IE4 style)."""
+    """Flat toolbar button that pops up on hover and sinks on click (IE4 style); a switched-on
+    toggle stays pressed on a lighter face, like a checked Win9x toolbar button."""
 
     def __init__(self, parent, image, text, command):
         super().__init__(parent, image=image, text=text, compound="top",
-                         bg=FACE, relief="flat", bd=1, padx=6, pady=1)
+                         bg=FACE, relief="flat", bd=1, padx=7, pady=2)
         self.command = command
-        self.bind("<Enter>", lambda e: self.config(relief="raised"))
-        self.bind("<Leave>", lambda e: self.config(relief="flat"))
+        self.down = False
+        self.bind("<Enter>", lambda e: self.down or self.config(relief="raised"))
+        self.bind("<Leave>", lambda e: self.config(relief="sunken" if self.down else "flat"))
         self.bind("<ButtonPress-1>", lambda e: self.config(relief="sunken"))
         self.bind("<ButtonRelease-1>", self._release)
 
+    def set_down(self, down):
+        self.down = down
+        self.config(relief="sunken" if down else "flat", bg=CHECKED if down else FACE)
+
     def _release(self, event):
         inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
-        self.config(relief="raised" if inside else "flat")
+        self.config(relief="sunken" if self.down else "raised" if inside else "flat")
         if inside:
             self.command()
+
+
+class SizeGrip(tk.Canvas):
+    """The diagonal ribs in the bottom-right corner; dragging them resizes the window."""
+
+    def __init__(self, parent, root, size):
+        super().__init__(parent, width=size, height=size, bg=FACE, highlightthickness=0, bd=0,
+                         cursor="size_nw_se")
+        self.root, self.start = root, None
+        for i in range(3):
+            o = size - 4 - i * 4
+            for d, colour in ((0, HILITE), (1, SHADOW), (2, SHADOW)):
+                self.create_line(o + d, size, size, o + d, fill=colour)
+        self.bind("<ButtonPress-1>", lambda e: setattr(self, "start", (e.x_root, e.y_root,
+                                                                       root.winfo_width(), root.winfo_height())))
+        self.bind("<B1-Motion>", self.drag)
+
+    def drag(self, e):
+        if self.start and self.root.state() == "normal":
+            x, y, w, h = self.start
+            self.root.geometry(f"{max(1, w + e.x_root - x)}x{max(1, h + e.y_root - y)}")
 
 
 class Dialog(tk.Toplevel):
@@ -671,139 +751,259 @@ def mask_bits(mask):
 class ScreenTable:
     """Black "screen" list with a bevelled header and a selection bar, drawn on a canvas.
 
+    columns: [(name, min_chars, anchor)]. Every column is as wide as its widest cell, so nothing is
+    cut off; the last one also fills the rest, and a table wider than the window scrolls sideways.
     rows: [(key, (cell, ...), colour or (colour, ...))]; redrawn only when something changed.
     """
 
+    PAD = 6     # text inset in a cell, header and body alike
+
     def __init__(self, app, parent, columns, on_select=None, empty=""):
         self.app, self.columns, self.on_select, self.empty = app, columns, on_select, empty
+        self.cw = app.mono.measure("0")
+        self.row_h = app.mono.metrics("linespace") + 4
+        self.widths = [w * self.cw + 2 * self.PAD for _, w, _ in columns]      # only ever grow: no jumping
         self.frame = tk.Frame(parent, bg=FACE, bd=2, relief="sunken")
         self.head = tk.Canvas(self.frame, bg=FACE, height=app.header_h, highlightthickness=0, bd=0)
-        self.head.pack(fill="x")
-        body = tk.Frame(self.frame, bg=SCREEN)
-        body.pack(fill="both", expand=True)
-        self.row_h = app.mono.metrics("linespace") + 4
-        self.canvas = tk.Canvas(body, bg=SCREEN, highlightthickness=0, bd=0, yscrollincrement=self.row_h)
-        sb = tk.Scrollbar(body, orient="vertical", command=self.scroll)
-        self.canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.canvas.bind("<Button-1>", self.click)
-        self.canvas.bind("<MouseWheel>", lambda e: self.scroll("scroll", int(-e.delta / 40), "units"))
-        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.canvas = tk.Canvas(self.frame, bg=SCREEN, highlightthickness=0, bd=0, takefocus=1,
+                                yscrollincrement=self.row_h, xscrollincrement=self.cw)
+        self.vsb = tk.Scrollbar(self.frame, orient="vertical", command=self.yview)
+        self.hsb = tk.Scrollbar(self.frame, orient="horizontal", command=self.xview)
+        self.corner = tk.Canvas(self.frame, bg=FACE, height=app.header_h, width=1, highlightthickness=0, bd=0)
+        self.canvas.configure(yscrollcommand=self.vsb.set, xscrollcommand=self.on_xscroll)
+        self.head.grid(row=0, column=0, sticky="ew")
+        self.corner.grid(row=0, column=1, sticky="nsew")
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.vsb.grid(row=1, column=1, sticky="ns")
+        self.hsb.grid(row=2, column=0, sticky="ew")
+        self.hsb.grid_remove()
+        self.frame.grid_rowconfigure(1, weight=1)
+        self.frame.grid_columnconfigure(0, weight=1)
+        c = self.canvas
+        c.bind("<Button-1>", self.click)
+        c.bind("<MouseWheel>", lambda e: self.yview("scroll", int(-e.delta / 40), "units"))
+        c.bind("<Shift-MouseWheel>", lambda e: self.xview("scroll", int(-e.delta / 20), "units"))
+        for keysym, step in (("Up", -1), ("Down", 1), ("Prior", -10), ("Next", 10), ("Home", -10 ** 6),
+                             ("End", 10 ** 6)):
+            c.bind(f"<{keysym}>", lambda e, s=step: self.move(s))
+        c.bind("<Configure>", lambda e: self.draw())
+        self.corner.bind("<Configure>", lambda e: (self.corner.delete("all"),
+                                                   bevel(self.corner, 0, 0, e.width, e.height)))
         self.rows, self.selected, self.key = [], None, None
 
-    def scroll(self, *args):
+    def yview(self, *args):
         self.canvas.yview(*args)
         if self.canvas.canvasy(0) < 0:
             self.canvas.yview_moveto(0)
 
+    def xview(self, *args):
+        self.canvas.xview(*args)
+
+    def on_xscroll(self, first, last):
+        self.hsb.set(first, last)
+        self.head.xview_moveto(first)     # the header has the same scroll width as the body
+
     def set_rows(self, rows):
         self.rows = rows
+        f = self.app.mono
+        for i, (name, _, _) in enumerate(self.columns):
+            need = max([self.app.ui_font.measure(name)] + [f.measure(str(r[1][i])) for r in rows])
+            self.widths[i] = max(self.widths[i], need + 2 * self.PAD)
         self.draw()
 
+    def index(self, key):
+        return next((i for i, r in enumerate(self.rows) if r[0] == key), None)
+
+    def select(self, key, notify=True):
+        self.selected = key
+        self.draw()
+        self.see(key)
+        if notify and self.on_select and key is not None:
+            self.on_select(key)
+
+    def see(self, key):
+        """Scroll so that the row is fully visible."""
+        i = self.index(key)
+        if i is None:
+            return
+        c = self.canvas
+        top, view = c.canvasy(0), c.winfo_height()
+        total = max(len(self.rows) * self.row_h, view)
+        if i * self.row_h < top:
+            c.yview_moveto(i * self.row_h / total)
+        elif (i + 1) * self.row_h > top + view:
+            c.yview_moveto(max(0, (i + 1) * self.row_h - view + self.row_h - 1) // self.row_h * self.row_h / total)
+
+    def move(self, step):
+        if not self.rows:
+            return
+        i = self.index(self.selected)
+        i = 0 if i is None else max(0, min(len(self.rows) - 1, i + step))
+        self.select(self.rows[i][0])
+
     def click(self, event):
+        self.canvas.focus_set()
         i = int(self.canvas.canvasy(event.y) // self.row_h)
         if 0 <= i < len(self.rows):
-            self.selected = self.rows[i][0]
-            self.draw()
-            if self.on_select:
-                self.on_select(self.selected)
+            self.select(self.rows[i][0])
+
+    def layout(self, view):
+        """x and width of every column; the last one reaches at least to the right edge."""
+        xs, x = [], 0
+        for w in self.widths:
+            xs.append(x)
+            x += w
+        widths = list(self.widths)
+        widths[-1] = max(widths[-1], view - xs[-1])
+        return xs, widths, xs[-1] + widths[-1]
 
     def draw(self):
         c, f = self.canvas, self.app.mono
         width, height = c.winfo_width(), c.winfo_height()
-        key = (tuple(self.rows), self.selected, width, height, self.empty)
-        if key == self.key:
+        key = (tuple(self.rows), self.selected, width, height, self.empty, tuple(self.widths))
+        if key == self.key or width < 2:
             return
         self.key = key
-        cw = f.measure("0")
+        xs, widths, total = self.layout(width)
         c.delete("all")
         for n, (rkey, cells, colours) in enumerate(self.rows):
             top = n * self.row_h
             mid = top + self.row_h // 2
             if rkey == self.selected:
-                c.create_rectangle(0, top, width, top + self.row_h - 1, fill=NAVY, outline="")
-                c.create_rectangle(1, top, width - 1, top + self.row_h - 2, outline=AMBER, dash=(1, 1))
-            x = 4
-            for i, ((_, w, anchor), val) in enumerate(zip(self.columns, cells)):
+                c.create_rectangle(0, top, total, top + self.row_h - 1, fill=NAVY, outline="")
+                c.create_rectangle(1, top, total - 1, top + self.row_h - 2, outline=AMBER, dash=(1, 1))
+            for i, ((_, _, anchor), val) in enumerate(zip(self.columns, cells)):
                 colour = colours[i] if isinstance(colours, tuple) else colours
-                px = w * cw if w else max(width - x, 40)
-                text = str(val)
-                if w and len(text) > w - 1:
-                    text = text[:max(w - 2, 1)] + "~"
-                c.create_text(x + px - cw if anchor == "e" else x, mid, text=text, anchor=anchor, font=f,
-                              fill=colour)
-                x += px
+                x = xs[i] + widths[i] - self.PAD if anchor == "e" else xs[i] + self.PAD
+                c.create_text(x, mid, text=str(val), anchor=anchor, font=f, fill=colour)
         if not self.rows and self.empty:
-            c.create_text(20, 20, anchor="w", font=f, fill=DIMGREEN, text=self.empty)
-        c.configure(scrollregion=(0, 0, width, max(len(self.rows) * self.row_h, height)))
-        h = self.head
+            c.create_text(self.PAD + self.cw, self.row_h // 2, anchor="nw", font=f, fill=DIMGREEN, text=self.empty,
+                          width=max(width - 2 * (self.PAD + self.cw), 100))
+        c.configure(scrollregion=(0, 0, total, max(len(self.rows) * self.row_h, height)))
+        if total > width + 1:
+            self.hsb.grid()
+        else:
+            self.hsb.grid_remove()
+        h, hh = self.head, self.app.header_h
         h.delete("all")
-        x, hw = 0, h.winfo_width()
-        for i, (name, w, anchor) in enumerate(self.columns):
-            ww = (w * cw + (4 if i == 0 else 0)) if w else max(hw - x, 40)
-            bevel(h, x, 0, x + ww, self.app.header_h)
-            h.create_text(x + ww - 6 if anchor == "e" else x + 6, self.app.header_h // 2, text=name,
+        h.configure(scrollregion=(0, 0, total, hh))
+        for i, (name, _, anchor) in enumerate(self.columns):
+            x0, x1 = xs[i], xs[i] + widths[i]
+            bevel(h, x0, 0, x1, hh)
+            h.create_text(x1 - self.PAD if anchor == "e" else x0 + self.PAD, hh // 2, text=name,
                           anchor=anchor, font=self.app.ui_font, fill=DARK)
-            x += ww
+        h.xview_moveto(c.xview()[0])
 
 
 def screen_text(app, parent, height=6):
     """Black read-only text box with the phosphor colours as tags."""
     wrap = tk.Frame(parent, bd=2, relief="sunken")
     t = tk.Text(wrap, bg=SCREEN, fg=GREEN, font=app.small_mono, bd=0, highlightthickness=0, height=height,
-                wrap="word", cursor="arrow", state="disabled", padx=4, pady=2, selectbackground=NAVY,
-                selectforeground=AMBER)
+                wrap="word", cursor="arrow", state="disabled", padx=6, pady=4, selectbackground=NAVY,
+                selectforeground=AMBER, spacing1=1, spacing2=1)
     sb = tk.Scrollbar(wrap, orient="vertical", command=t.yview)
     t.configure(yscrollcommand=sb.set)
     sb.pack(side="right", fill="y")
     t.pack(side="left", fill="both", expand=True)
-    hang = 11 * app.small_mono.measure("0")        # wrapped lines stay under the text, not the marker
-    for colour in (GREEN, DIMGREEN, RED, AMBER, YELLOW, GREY, "#ffffff"):
-        t.tag_configure(colour, foreground=colour, lmargin2=hang)
-    t.tag_configure("head", foreground=AMBER, font=app.mono)
+    t.indent_px = app.small_mono.measure("0")
+    t.tag_configure("head", foreground=AMBER, font=app.mono, spacing1=2, spacing3=2)
     t.bind("<Control-c>", lambda e: app.root.clipboard_append(t.get("sel.first", "sel.last"))
            if t.tag_ranges("sel") else None)
     return wrap, t
 
 
+def text_tag(t, colour, indent=0):
+    """Tag for a colour whose wrapped lines continue `indent` characters in, under the text."""
+    if colour == "head":
+        return colour
+    name = f"{colour}+{indent}"
+    if name not in t.tag_names():
+        t.tag_configure(name, foreground=colour, lmargin2=indent * t.indent_px)
+    return name
+
+
 def put(text_widget, parts, clear=False):
-    """Write [(text, colour or 'head')] into a screen_text box."""
+    """Write [(text, colour or 'head'[, indent])] into a screen_text box.
+
+    indent: where wrapped lines continue, in characters; give it to every part of a line.
+    """
     text_widget.configure(state="normal")
     if clear:
         text_widget.delete("1.0", "end")
-    for text, colour in parts:
-        text_widget.insert("end", text, colour)
+    for text, colour, *indent in parts:
+        text_widget.insert("end", text, text_tag(text_widget, colour, *indent))
     text_widget.configure(state="disabled")
 
 
 class Tabs:
-    """Win9x property-sheet tabs: a row of raised labels over a raised panel."""
+    """Win9x property-sheet tabs: the selected one stands 2 px higher and opens into the panel."""
+
+    RAISE = 2
 
     def __init__(self, app, parent, on_change):
         self.app, self.on_change = app, on_change
+        f = app.ui_font
+        self.tab_h = f.metrics("linespace") + 8
         self.frame = tk.Frame(parent, bg=FACE)
-        self.bar = tk.Frame(self.frame, bg=FACE)
-        self.bar.pack(fill="x", padx=2)
+        self.bar = tk.Canvas(self.frame, bg=FACE, height=self.tab_h + self.RAISE, highlightthickness=0, bd=0)
+        self.bar.pack(fill="x")
         self.panel = tk.Frame(self.frame, bg=FACE, bd=2, relief="raised")
         self.panel.pack(fill="both", expand=True)
-        self.tabs, self.pages, self.current = {}, {}, None
+        self.gap = tk.Frame(self.panel, bg=FACE, height=2)    # hides the panel's top edge under the selected tab
+        self.bar.bind("<Button-1>", self.click)
+        self.tabs, self.pages, self.current = [], {}, None
 
     def add(self, name, page):
-        lbl = tk.Label(self.bar, text=name, bg=FACE, bd=2, relief="raised", padx=10, pady=1)
-        lbl.pack(side="left", anchor="s")
-        lbl.bind("<Button-1>", lambda e: self.show(name))
-        self.tabs[name], self.pages[name] = lbl, page
+        self.tabs.append(name)
+        self.pages[name] = page
+
+    def spans(self):
+        x, out = 2, []
+        for name in self.tabs:
+            w = self.app.ui_font.measure(name) + 20
+            out.append((name, x, x + w))
+            x += w
+        return out
+
+    def click(self, event):
+        for name, x0, x1 in self.spans():
+            if x0 <= event.x < x1:
+                self.show(name)
+
+    def step(self, d):
+        self.show(self.tabs[(self.tabs.index(self.current) + d) % len(self.tabs)])
+
+    def draw(self):
+        c, top_y = self.bar, self.tab_h + self.RAISE
+        c.delete("all")
+        sel = None
+        for name, x0, x1 in self.spans():
+            if name == self.current:
+                sel = (name, x0 - 2, x1 + 2)
+                continue
+            self.draw_tab(name, x0, x1, self.RAISE, top_y)
+        if sel:
+            name, x0, x1 = sel
+            self.draw_tab(name, x0, x1, 0, top_y)
+            self.gap.place(x=x0 + 1, y=0, width=x1 - x0 - 3, height=2)
+
+    def draw_tab(self, name, x0, x1, y0, y1):
+        c = self.bar
+        c.create_rectangle(x0, y0, x1, y1, fill=FACE, outline="")
+        c.create_line(x0, y1, x0, y0 + 2, x0 + 2, y0, x1 - 2, y0, fill=HILITE)     # rounded top-left
+        c.create_line(x1 - 2, y0 + 1, x1 - 2, y1, fill=SHADOW)
+        c.create_line(x1 - 2, y0 + 1, x1 - 1, y0 + 2, x1 - 1, y1, fill=DARK)
+        c.create_text((x0 + x1) // 2, (y0 + y1) // 2 + 1, text=name, font=self.app.ui_font, fill=DARK)
 
     def show(self, name):
         if self.current == name:
             return
         if self.current:
             self.pages[self.current].pack_forget()
-            self.tabs[self.current].config(pady=1, font=self.app.ui_font)
         self.current = name
-        self.tabs[name].config(pady=3, font=self.app.ui_bold)
-        self.pages[name].pack(in_=self.panel, fill="both", expand=True, padx=4, pady=4)
+        self.pages[name].pack(in_=self.panel, fill="both", expand=True, padx=6, pady=6)
+        self.gap.lift()
+        self.draw()
         self.on_change(name)
 
 
@@ -848,20 +1048,21 @@ class App:
         self.mono = pick_font(root, ["Fixedsys", "Terminal", "Lucida Console", "Courier New",
                                      "DejaVu Sans Mono"], 10)
         self.small_mono = pick_font(root, ["Lucida Console", "Courier New", "DejaVu Sans Mono"], 9)
-        self.big_mono = pick_font(root, ["Fixedsys", "Lucida Console", "Courier New", "DejaVu Sans Mono"], 16,
-                                  "bold")
         root.option_add("*Font", self.ui_font)
         self.header_h = self.ui_font.metrics("linespace") + 6
         cw, lh = self.mono.measure("0"), self.mono.metrics("linespace")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        width = min(max(1000, 120 * cw + 70), int(sw * 0.94))     # the access point table decides
+        width = min(max(1000, 132 * cw + 80), int(sw * 0.94))     # the access point table decides
         height = min(max(720, 46 * lh), int(sh * 0.88))
         root.geometry(f"{width}x{height}")
         root.minsize(min(820, width), min(560, height))
 
-        self.icons = {n: make_icon(n) for n in ICONS}
-        self.big_icon = make_icon("app", 2)
-        root.iconphoto(True, self.big_icon, self.icons["app"])
+        # pixel art only scales cleanly by whole numbers: 16 px up to 125 %, 32 px from 150 %
+        zoom = max(1, int(root.winfo_fpixels("1i") / 96 + 0.5))
+        self.icons = {n: make_icon(n, zoom) for n in ICONS}
+        self.big_icon = make_icon("app", 2 * zoom)
+        root.iconphoto(True, make_icon("app", 2), make_icon("app"))
+        self.grip = 12 * zoom
 
         st = self.settings
         if IS_WINDOWS:   # the registry is the truth: Task Manager can remove the entry too
@@ -968,6 +1169,8 @@ class App:
         r.bind("<F5>", lambda e: self.scan())
         r.bind("<Control-r>", lambda e: self.reconnect())
         r.bind("<Control-t>", lambda e: self.test_auth())
+        r.bind("<Control-Tab>", lambda e: (self.tabs.step(1), "break")[1])
+        r.bind("<Control-Shift-Tab>", lambda e: (self.tabs.step(-1), "break")[1])
 
     def build_toolbar(self):
         bar = tk.Frame(self.root, bg=FACE, bd=1, relief="raised")
@@ -980,71 +1183,91 @@ class App:
                   (("expert", "Expert", self.toggle_expert), ("capture", "Test Auth", self.test_auth),
                    ("report", "Report", self.wlan_report)),
                   (("top", "On Top", self.toggle_top), ("info", "About", lambda: AboutDialog(self))))
+        self.toolbuttons = {}
         for gi, group in enumerate(groups):
             if gi:
-                tk.Frame(inner, width=2, bd=1, relief="sunken").pack(side="left", fill="y", padx=6)
+                tk.Frame(inner, width=2, bd=1, relief="sunken").pack(side="left", fill="y", padx=6, pady=2)
             for icon, text, cmd in group:
-                ToolButton(inner, self.icons[icon], text, cmd).pack(side="left")
+                self.toolbuttons[icon] = ToolButton(inner, self.icons[icon], text, cmd)
+                self.toolbuttons[icon].pack(side="left", padx=1)
+        self.toolbuttons["top"].set_down(self.on_top.get())
+
+    STATUS_WIDTHS = (("msg", 0), ("ssid", 18), ("signal", 8), ("gw", 13), ("mode", 7), ("clock", 8))
 
     def build_statusbar(self):
         bar = tk.Frame(self.root, bg=FACE)
-        bar.pack(side="bottom", fill="x", padx=2, pady=(0, 2))
+        bar.pack(side="bottom", fill="x", padx=(2, 0), pady=(2, 0))
         self.status = {}
-        for key, width in (("msg", 0), ("ssid", 22), ("signal", 9), ("gw", 16), ("mode", 8), ("clock", 9)):
-            lbl = tk.Label(bar, text="", bg=FACE, bd=1, relief="sunken", anchor="w", padx=3, width=width or None)
-            lbl.pack(side="left", fill="x" if not width else None, expand=not width, padx=(0, 2))
+        for key, width in self.STATUS_WIDTHS:
+            lbl = tk.Label(bar, text="", bg=FACE, bd=1, relief="sunken", anchor="w", padx=4, pady=1,
+                           width=width or None)
+            lbl.pack(side="left", fill="x" if not width else None, expand=not width, padx=(0, 2), pady=(0, 2))
             self.status[key] = lbl
-        tk.Label(bar, text="", bg=FACE, width=2).pack(side="left")   # size-grip spot
+        self.status["mode"].config(text="User")
+        SizeGrip(bar, self.root, self.grip).pack(side="left", anchor="se")
+
+    def set_status(self, key, text, **kw):
+        """Status bar field that grows with its text instead of cutting it off."""
+        base = dict(self.STATUS_WIDTHS)[key]
+        lbl = self.status[key]
+        f = self.ui_font
+        width = max(base, -(-f.measure(text) // f.measure("0")) + 1) if base else None
+        if lbl.cget("text") != text or (width and lbl.cget("width") != width):
+            lbl.config(text=text, **({"width": width} if width else {}), **kw)
 
     def build_body(self):
         pane = tk.PanedWindow(self.root, orient="vertical", bg=FACE, bd=0, sashwidth=6, sashrelief="raised")
         pane.pack(fill="both", expand=True, padx=4, pady=(4, 2))
 
         top = tk.Frame(pane, bg=FACE)
-        cbox = tk.LabelFrame(top, text=" Connection ", bg=FACE, bd=2, relief="groove")
-        cbox.pack(side="left", fill="both", padx=(0, 4))
-        cwrap = tk.Frame(cbox, bd=2, relief="sunken")
+        self.cbox = tk.LabelFrame(top, text=" Connection ", bg=FACE, bd=2, relief="groove")
+        self.cbox.pack(side="left", fill="both", padx=(0, 4))
+        cwrap = tk.Frame(self.cbox, bd=2, relief="sunken")
         cwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         lh = self.small_mono.metrics("linespace") + 3
-        self.conn_view = tk.Canvas(cwrap, bg=SCREEN, highlightthickness=0, bd=0, width=72 * self.small_mono.measure("0"),
-                                   height=8 * lh + 10)
+        screen_h = CONN_ROWS * lh + 12
+        self.conn_view = tk.Canvas(cwrap, bg=SCREEN, highlightthickness=0, bd=0,
+                                   width=72 * self.small_mono.measure("0"), height=screen_h)
         self.conn_view.pack(fill="both", expand=True)
-        gbox = tk.LabelFrame(top, text=" Signal and Gateway ", bg=FACE, bd=2, relief="groove")
+        self.gbox = gbox = tk.LabelFrame(top, text=f" Signal and Gateway, last {GRAPH_SECONDS // 60} min ", bg=FACE, bd=2, relief="groove")
         gbox.pack(side="left", fill="both", expand=True)
         gwrap = tk.Frame(gbox, bd=2, relief="sunken")
         gwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        self.graph = tk.Canvas(gwrap, bg=SCREEN, highlightthickness=0, bd=0, height=8 * lh + 10)
+        self.graph = tk.Canvas(gwrap, bg=SCREEN, highlightthickness=0, bd=0, height=screen_h)
         self.graph.pack(fill="both", expand=True)
-        pane.add(top, minsize=6 * lh, height=8 * lh + 56, stretch="never")
+        top.update_idletasks()
+        chrome = self.cbox.winfo_reqheight() - screen_h     # group box title and borders
+        pane.add(top, minsize=screen_h + chrome, height=screen_h + chrome, stretch="never")
 
         self.tabs = Tabs(self, pane, self.on_tab)
         # Access Points
         self.ap_table = ScreenTable(self, self.tabs.panel, [
-            (" ", 2, "w"), ("SSID", 16, "w"), ("BSSID", 18, "w"), ("AP Name", 15, "w"), ("Ch", 4, "e"),
-            ("Band", 5, "w"), ("MHz", 4, "e"), ("Signal", 8, "e"), ("Security", 12, "w"), ("Standard", 9, "w"),
-            ("k v r", 6, "w"), ("PMF", 9, "w"), ("Clients", 6, "e"), ("Load", 5, "e"), ("", 0, "w")],
+            (" ", 1, "w"), ("SSID", 12, "w"), ("BSSID", 17, "w"), ("AP Name", 10, "w"), ("Ch", 3, "e"),
+            ("Band", 3, "w"), ("MHz", 3, "e"), ("Signal", 7, "e"), ("Security", 8, "w"), ("Standard", 7, "w"),
+            ("k v r", 5, "w"), ("PMF", 7, "w"), ("Clients", 3, "e"), ("Load", 4, "e"), ("", 0, "w")],
             empty="No access points yet - scanning ...")
         self.tabs.add("Access Points", self.ap_table.frame)
         # Connections
-        cpage = tk.PanedWindow(self.tabs.panel, orient="vertical", bg=FACE, bd=0, sashwidth=5,
+        cpage = tk.PanedWindow(self.tabs.panel, orient="vertical", bg=FACE, bd=0, sashwidth=6,
                                sashrelief="raised")
         self.att_table = ScreenTable(self, cpage, [
-            ("Time", 15, "w"), ("Type", 11, "w"), ("SSID", 18, "w"), ("Result", 8, "w"), ("Total", 9, "e"),
-            ("Assoc", 9, "e"), ("802.1X", 9, "e"), ("Keys", 9, "e"), ("Detail", 0, "w")],
+            ("Time", 14, "w"), ("Type", 10, "w"), ("SSID", 12, "w"), ("Result", 6, "w"), ("Total", 7, "e"),
+            ("Assoc", 7, "e"), ("802.1X", 7, "e"), ("Keys", 7, "e"), ("Detail", 20, "w")],
             on_select=self.show_attempt, empty="No connection attempts in the event log (last 7 days).")
-        cpage.add(self.att_table.frame, minsize=80, height=210, stretch="always")
+        cpage.add(self.att_table.frame, minsize=4 * self.att_table.row_h, height=11 * self.att_table.row_h,
+                  stretch="always")
         dwrap, self.att_detail = screen_text(self, cpage)
         cpage.add(dwrap, minsize=60, stretch="always")
         self.tabs.add("Connections", cpage)
         # Profile
         ppage = tk.Frame(self.tabs.panel, bg=FACE)
         prow = tk.Frame(ppage, bg=FACE)
-        prow.pack(fill="x", pady=(0, 4))
+        prow.pack(fill="x", pady=(0, 6))
         tk.Label(prow, text="Profile:", bg=FACE).pack(side="left")
         self.v_profile = tk.StringVar(value="")
         self.profile_menu = tk.OptionMenu(prow, self.v_profile, "")
-        self.profile_menu.config(bg=FACE, activebackground=FACE, highlightthickness=0, width=28, anchor="w")
-        self.profile_menu.pack(side="left", padx=4)
+        self.profile_menu.config(bg=FACE, activebackground=FACE, highlightthickness=0, width=24, anchor="w")
+        self.profile_menu.pack(side="left", padx=6)
         grey_button(prow, "Refresh", lambda: self.show_profile(self.v_profile.get() or None)).pack(side="left")
         pwrap, self.profile_text = screen_text(self, ppage)
         pwrap.pack(fill="both", expand=True)
@@ -1052,7 +1275,7 @@ class App:
         # Capture
         kpage = tk.Frame(self.tabs.panel, bg=FACE)
         krow = tk.Frame(kpage, bg=FACE)
-        krow.pack(fill="x", pady=(0, 4))
+        krow.pack(fill="x", pady=(0, 6))
         self.cap_buttons = {}
         for name, cmd in (("Test Authentication", self.test_auth), ("Start Capture", self.start_capture),
                           ("Stop and Analyze", self.stop_capture), ("Save for Wireshark...", self.save_capture),
@@ -1069,7 +1292,7 @@ class App:
 
         lbox = tk.LabelFrame(pane, text=" Event Log ", bg=FACE, bd=2, relief="groove")
         lwrap, self.logbox = screen_text(self, lbox)
-        self.logbox.configure(wrap="none")
+        self.logbox.bind("<Configure>", self.fit_log)
         lwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         pane.add(lbox, minsize=80, height=150, stretch="always")
         self.capture_intro()
@@ -1139,7 +1362,8 @@ class App:
     def update_expert(self):
         on = self.expert.active
         self.expert_menu.entryconfig(0, label="Leave Expert Mode" if on else "Enter Expert Mode...")
-        self.status["mode"].config(text="EXPERT" if on else "user", fg="#800000" if on else DARK)
+        self.set_status("mode", "Expert" if on else "User", fg="#800000" if on else DARK,
+                        font=self.ui_bold if on else self.ui_font)
         self.capture_intro()
 
     def need_expert(self, then):
@@ -1290,23 +1514,23 @@ class App:
         parts = [("\nVerdict\n", "head")]
         for level, text in a.findings:
             mark = {"ok": "  OK   ", "bad": "  !!   ", "warn": "  !    "}.get(level, "  -    ")
-            parts.append((mark + text + "\n", LEVEL.get(level, GREEN)))
+            parts.append((mark + text + "\n", LEVEL.get(level, GREEN), 7))
         if a.server_certs:
             parts.append(("\nServer certificate chain (as sent)\n", "head"))
             for i, c in enumerate(a.server_certs):
-                parts.append((f"  {i + 1}. {wlan.name_str(c['subject'])}\n", GREEN))
+                parts.append((f"  {i + 1}. {wlan.name_str(c['subject'])}\n", GREEN, 5))
                 parts.append((f"     issuer {wlan.name_str(c['issuer'])}, valid {c['not_before']:%Y-%m-%d} .. "
-                              f"{c['not_after']:%Y-%m-%d}\n", DIMGREEN))
+                              f"{c['not_after']:%Y-%m-%d}\n", DIMGREEN, 5))
                 if c["san"]:
-                    parts.append((f"     names {', '.join(c['san'])}\n", DIMGREEN))
+                    parts.append((f"     names {', '.join(c['san'])}\n", DIMGREEN, 5))
                 parts.append((f"     usage {', '.join(c['eku']) or 'any'}{', CA' if c['ca'] else ''}, "
-                              f"sha1 {c['sha1']}\n", DIMGREEN))
+                              f"sha1 {c['sha1']}\n", DIMGREEN, 5))
         if a.steps:
             parts.append(("\nExchange  (PC -> = sent by this PC, <- AP = from the access point / RADIUS)\n",
                           "head"))
             for s in a.steps:
                 who = "PC ->  " if s.tx else "  <- AP"
-                parts.append((f"  {s.rel:9.1f} ms  {who}  {s.text}\n", LEVEL.get(s.level, GREEN)))
+                parts.append((f"  {s.rel:9.1f} ms  {who}  {s.text}\n", LEVEL.get(s.level, GREEN), 25))
         parts.append((f"\n{len(a.frames)} EAPOL frames. File > Save Capture for Wireshark keeps them.\n", DIMGREEN))
         put(self.cap_text, parts)
         bad = sum(1 for lv, _ in a.findings if lv == "bad")
@@ -1408,8 +1632,8 @@ class App:
             parts.append((f"{a.reason}\n", RED if a.result == "FAILED" else YELLOW))
         for e in a.events:
             text, level = wlan.describe(e)
-            parts.append((f"  +{(e.time - t0).total_seconds() * 1000:8.0f} ms  [{e.id}]  {text}\n",
-                          LEVEL.get(level, GREEN)))
+            parts.append((f"  +{(e.time - t0).total_seconds() * 1000:8.0f} ms  {f'[{e.id}]':<7}  {text}\n",
+                          LEVEL.get(level, GREEN), 25))
         root = next((e.get("EAPRootCauseString") for e in a.events if e.get("EAPRootCauseString")), "")
         if root:
             parts.append(("\nWindows says: ", AMBER))
@@ -1428,6 +1652,8 @@ class App:
         menu.delete(0, "end")
         for n in names:
             menu.add_command(label=n, command=lambda n=n: (self.v_profile.set(n), self.show_profile(n)))
+        f = self.ui_font
+        self.profile_menu.config(width=max([24] + [-(-f.measure(n) // f.measure("0")) + 1 for n in names]))
         conn = self.snap.get("conn") or {}
         name = name or conn.get("profile") or (names[0] if names else None)
         self.v_profile.set(name or "")
@@ -1448,8 +1674,8 @@ class App:
         parts = [(f"Profile {p['name']}", "head"), (f"   ({origin}, connects {p['mode'] or '?'})\n\n", DIMGREEN)]
 
         def row(label, value, colour=GREEN):
-            parts.append((f"  {label:<16}", DIMGREEN))
-            parts.append((f"{value}\n", colour))
+            parts.append((f"  {label:<18}", DIMGREEN, 20))
+            parts.append((f"{value}\n", colour, 20))
         row("SSID", p["ssid"] or "-")
         row("Security", f"{p['auth']} / {p['encryption']}" + (", 802.1X" if p["onex"] else ""))
         hints = []
@@ -1500,13 +1726,13 @@ class App:
                     bad = c["not_after"] < now or not has_key
                     parts.append((f"  {store:<9} {wlan.name_str(c['subject'])}, from {wlan.common_name(c['issuer'])}, "
                                   f"until {c['not_after']:%Y-%m-%d}"
-                                  f"{'' if has_key else ', NO private key'}\n", RED if bad else GREEN))
+                                  f"{'' if has_key else ', NO private key'}\n", RED if bad else GREEN, 12))
         else:
-            parts.append(("\n  Not an 802.1X network: nothing to check beyond the passphrase.\n", DIMGREEN))
+            parts.append(("\n  Not an 802.1X network: nothing to check beyond the passphrase.\n", DIMGREEN, 2))
         if hints:
             parts.append(("\nHints\n", "head"))
             for level, text in hints:
-                parts.append(("  " + text + "\n", LEVEL[level]))
+                parts.append(("  " + text + "\n", LEVEL[level], 2))
         parts.append(("\nProfile XML\n", "head"))
         parts.append((xml.strip() + "\n", DIMGREEN))
         put(self.profile_text, parts, clear=True)
@@ -1587,65 +1813,107 @@ class App:
                 when = f"{until:%H:%M}" if until.date() == datetime.now().date() else f"{until:%d.%m. %H:%M}"
                 server = "lease" if ip["dhcp_server"] in ip["gateways"] else ip["dhcp_server"]
                 right.append(("DHCP", f"{server} until {when}", DIMGREEN))
-        x = 8
+        x = 10
         for items in (left, right):
-            for i, (label, value, colour) in enumerate(items):
+            lines = []
+            for label, value, colour in items:      # an overlong value (an error text) wraps, never cut
+                for n, part in enumerate(textwrap.wrap(value, CONN_VALUE) or [""]):
+                    lines.append(("" if n else label, part, colour))
+            for i, (label, value, colour) in enumerate(lines[:CONN_ROWS]):
                 y = 6 + i * lh
                 c.create_text(x, y, text=label, anchor="nw", font=f, fill=DIMGREEN)
-                c.create_text(x + 9 * cw, y, text=value, anchor="nw", font=f, fill=colour)
-            x += 9 * cw + max([f.measure(v) for _, v, _ in items] + [24 * cw]) + 2 * cw
-        need = min(max(x, 60 * cw), int(self.root.winfo_width() * 0.7))
+                c.create_text(x + 10 * cw, y, text=value, anchor="nw", font=f, fill=colour)
+            x += 10 * cw + max([f.measure(v) for _, v, _ in lines] + [22 * cw]) + 3 * cw
+        need = max(x - cw, 60 * cw)
         if abs(int(c.cget("width")) - need) > cw:      # grow or shrink the box to its content
             c.config(width=need)
+        self.root.after_idle(self.fit_top)
+
+    def fit_top(self):
+        """Keep the window wide enough for the whole connection box plus a usable graph."""
+        r, g = self.root, self.graph
+        need = (self.cbox.winfo_reqwidth() + 4 + self.gbox.winfo_reqwidth() - g.winfo_reqwidth()
+                + GRAPH_MIN * self.small_mono.measure("0") + 8)     # 4 + 8: padding between and around
+        base_w, base_h = r.minsize()
+        if need > base_w:
+            r.minsize(need, base_h)
 
     def draw_graph(self):
         s = self.snap
         samples, pings = s.get("samples") or [], s.get("pings") or []
         c = self.graph
         w, h = c.winfo_width(), c.winfo_height()
-        key = (len(samples), samples[-1] if samples else None, pings[-1] if pings else None, w, h)
-        if key == self.keys.get("graph") or w < 50:
+        rssi = s.get("rssi")
+        key = (len(samples), samples[-1] if samples else None, pings[-1] if pings else None, rssi, w, h)
+        if key == self.keys.get("graph") or w < 80:
             return
         self.keys["graph"] = key
         c.delete("all")
         f = self.small_mono
+        lh, cw = f.metrics("linespace"), f.measure("0")
         now = time.time()
-        x0, x1, y0 = 36, w - 6, 6
-        band = 22
-        y1 = h - band - 8
+        # plot on the left, the current value as LED digits on the right, gateway pings along the bottom
+        band = lh + 4
+        by = h - 6
+        y0, y1 = lh // 2 + 6, by - band - lh // 2 - 4
+        digit_h = max(lh * 2, min(int((y1 - y0) * 0.55), lh * 4))
+        x0, x1 = 10 + f.measure("-90") + 6, w - 12 - led_width("-100", digit_h) - 2 * cw
 
         def X(t):
             return x1 - (now - t) / GRAPH_SECONDS * (x1 - x0)
 
         def Y(dbm):
-            return y0 + (-25 - max(-95, min(-25, dbm))) / 70 * (y1 - y0)
+            return y0 + (-30 - max(-90, min(-30, dbm))) / 60 * (y1 - y0)
+
+        def label(x, y, text, anchor, colour):      # on black, so lines never run through text
+            item = c.create_text(x, y, text=text, anchor=anchor, font=f, fill=colour)
+            bx0, by0, bx1, by1 = c.bbox(item)
+            c.create_rectangle(bx0 - 2, by0, bx1 + 2, by1, fill=SCREEN, outline="")
+            c.tag_raise(item)
+
+        colour = signal_colour(rssi)
+        text = str(rssi) if rssi is not None else "--"
+        lx = w - 12 - led_width(text, digit_h)
+        led(c, lx, y0, text, digit_h, colour)
+        verdict = "no signal" if rssi is None else "good" if rssi >= -67 else "fair" if rssi >= -75 else "weak"
+        c.create_text(w - 12, y0 + digit_h + 6, text=f"dBm {verdict}" if rssi is not None else verdict,
+                      anchor="ne", font=f, fill=colour)
+        last = next((p[1] for p in reversed(pings) if p[1] is not False), False)
+        if last is not False:
+            c.create_text(w - 12, by - band // 2, anchor="e", font=f, text="no reply" if last is None
+                          else f"{last} ms", fill=RED if last is None else DIMGREEN)
         for sec in range(0, GRAPH_SECONDS + 1, 60):
             x = X(now - sec)
-            c.create_line(x, y0, x, h - 4, fill="#003000")
+            c.create_line(x, y0, x, y1, fill="#003000")
         for dbm in (-30, -50, -70, -90):
             y = Y(dbm)
             c.create_line(x0, y, x1, y, fill="#004000")
-            c.create_text(x0 - 4, y, text=str(dbm), anchor="e", font=f, fill=DIMGREEN)
+            c.create_text(x0 - 6, y, text=str(dbm), anchor="e", font=f, fill=DIMGREEN)
         for dbm, colour in ((-67, "#808000"), (-75, "#800000")):     # enough for voice / still usable
             c.create_line(x0, Y(dbm), x1, Y(dbm), fill=colour, dash=(2, 3))
-        pts = []
-        for t, rssi, mark in samples:
+        pts, marks = [], []
+        for t, value, mark in samples:
             if now - t > GRAPH_SECONDS:
                 continue
             if mark:
-                x = X(t)
-                c.create_line(x, y0, x, y1, fill=AMBER, dash=(1, 2))
-                c.create_text(x + 2, y1 - 2, text="roam", anchor="sw", font=f, fill=AMBER)
-            if rssi is None:
+                marks.append(X(t))
+            if value is None:
                 if len(pts) >= 4:
                     c.create_line(*pts, fill=GREEN, width=2)
                 pts = []
                 continue
-            pts += [X(t), Y(rssi)]
+            pts += [X(t), Y(value)]
         if len(pts) >= 4:
             c.create_line(*pts, fill=GREEN, width=2)
-        by = h - 4
-        c.create_text(x0 - 4, by - band // 2, text="gw", anchor="e", font=f, fill=DIMGREEN)
+        last_label = -1e9
+        for x in marks:
+            c.create_line(x, y0, x, by, fill=AMBER, dash=(1, 2))
+            if x - last_label > f.measure("roam") + 8:
+                right = x + f.measure("roam") + 6 < x1
+                label(x + 3 if right else x - 3, y0 + 1, "roam", "nw" if right else "ne", AMBER)
+                last_label = x
+        c.create_text(x0 - 6, by - band // 2, text="gw", anchor="e", font=f, fill=DIMGREEN)
+        c.create_line(x0, by, x1, by, fill="#003000")
         for t, rtt in pings:
             if now - t > GRAPH_SECONDS or rtt is False:
                 continue
@@ -1654,24 +1922,18 @@ class App:
                 c.create_line(x, by, x, by - band, fill=RED, width=2)
             else:
                 c.create_line(x, by, x, by - max(2, min(band, rtt / 100 * band)), fill=DIMGREEN, width=2)
-        rssi = s.get("rssi")
-        if rssi is not None:
-            c.create_text(x1 - 4, y0 + 2, text=f"{rssi} dBm", anchor="ne", font=self.big_mono,
-                          fill=signal_colour(rssi))
-        if x1 - x0 > 260:
-            c.create_text(x0 + 4, y0 + 2, text=f"last {GRAPH_SECONDS // 60} min", anchor="nw", font=f,
-                          fill=DIMGREEN)
 
     # ---- actions -----------------------------------------------------------------
 
     def apply_top(self):
         self.root.attributes("-topmost", self.on_top.get())
+        self.toolbuttons["top"].set_down(self.on_top.get())
         self.persist()
 
     def toggle_top(self):
         self.on_top.set(not self.on_top.get())
         self.apply_top()
-        self.flash("Always on top " + ("ON." if self.on_top.get() else "OFF."))
+        self.flash("Always on top " + ("on." if self.on_top.get() else "off."))
 
     def persist(self):
         self.settings.update(on_top=self.on_top.get(), autostart=self.v_autostart.get(),
@@ -1792,13 +2054,25 @@ class App:
 
     def log(self, text, level="info", when=None):
         colour = LEVEL.get(level, GREEN)
-        self.logbox.configure(state="normal")
-        self.logbox.insert("end", f"{(when or datetime.now()):%H:%M:%S}  {text}\n", colour)
-        lines = int(self.logbox.index("end-1c").split(".")[0])
+        t = self.logbox
+        t.configure(state="normal")
+        new = "" if t.compare("end-1c", "==", "1.0") else "\n"     # no empty last line below the newest
+        t.insert("end", f"{new}{(when or datetime.now()):%H:%M:%S}  {text}", text_tag(t, colour, 10))
+        lines = int(t.index("end-1c").split(".")[0])
         if lines > LOG_LINES:
-            self.logbox.delete("1.0", f"{lines - LOG_LINES}.0")
-        self.logbox.see("end")
-        self.logbox.configure(state="disabled")
+            t.delete("1.0", f"{lines - LOG_LINES + 1}.0")
+        t.see("end")
+        t.configure(state="disabled")
+
+    def fit_log(self, event):
+        """Pad the log so that it shows whole lines only, also when it follows the newest entry."""
+        t = self.logbox
+        line = self.small_mono.metrics("linespace") + int(t.cget("spacing1"))
+        inner = event.height - 2 * (int(t.cget("bd")) + int(t.cget("highlightthickness"))) - 8
+        pady = 4 + (inner % line) // 2
+        if int(t.cget("pady")) != pady:
+            t.configure(pady=pady)
+        t.see("end")
 
     def clear_log(self):
         self.logbox.configure(state="normal")
@@ -1830,10 +2104,10 @@ class App:
                     self.update_expert()
                     messagebox.showerror(ev[1], ev[2], parent=self.root)
             elif kind == "caplog":
-                put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  {ev[1]}\n", ev[2])])
+                put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  {ev[1]}\n", ev[2], 10)])
             elif kind == "capfail":
                 self.busy = self.capturing = self.testing = False
-                put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  FAILED: {ev[1]}\n", RED)])
+                put(self.cap_text, [(f"{datetime.now():%H:%M:%S}  FAILED: {ev[1]}\n", RED, 10)])
                 self.log(f"capture failed: {ev[1]}", "bad")
                 if not self.expert.active:
                     self.update_expert()
@@ -1877,26 +2151,26 @@ class App:
                 self.att_table.set_rows(self.att_rows())
                 keys = [r[0] for r in self.att_table.rows]
                 if self.att_table.selected not in keys:
-                    self.att_table.selected = keys[0] if keys else None
+                    self.att_table.select(keys[0] if keys else None, notify=False)
                 if self.att_table.selected is not None:     # new events may extend the shown attempt
                     self.show_attempt(self.att_table.selected)
             else:
                 self.att_table.draw()
 
     def update_status(self):
-        s, st = self.snap, self.status
+        s = self.snap
         conn, rssi = s.get("conn"), s.get("rssi")
         if time.time() > self.flash_until:
-            st["msg"].config(text="Ready" if conn else "Not connected" if s.get("location", True)
-                             else "Location permission off - see Network > Windows Location Settings")
+            self.set_status("msg", "Ready" if conn else "Not connected" if s.get("location", True)
+                            else "Location off - see Network > Windows Location Settings")
         hidden = not conn and not s.get("location", True) and (s.get("iface") or {}).get("state") == 1
-        st["ssid"].config(text=(conn["ssid"] or conn["profile"]) if conn else "(hidden)" if hidden
-                          else "not connected")
-        st["signal"].config(text=f"{rssi} dBm" if rssi is not None else "-")
+        self.set_status("ssid", (conn["ssid"] or conn["profile"]) if conn else "(hidden)" if hidden
+                        else "not connected")
+        self.set_status("signal", f"{rssi} dBm" if rssi is not None else "-")
         pings = [p[1] for p in s.get("pings", [])[-10:] if p[1] is not False]
         last = pings[-1] if pings else False
-        st["gw"].config(text="gw -" if last is False else f"gw {last} ms" if last is not None else "gw no reply")
-        st["clock"].config(text=f"{datetime.now():%H:%M:%S}")
+        self.set_status("gw", "gw -" if last is False else f"gw {last} ms" if last is not None else "gw no reply")
+        self.set_status("clock", f"{datetime.now():%H:%M:%S}")
         title = (f"{APP} - {conn['ssid']}  {rssi} dBm" if conn and rssi is not None
                  else f"{APP} - connected, location permission off" if hidden else f"{APP} - not connected")
         if self.root.title() != title:
