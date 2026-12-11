@@ -35,7 +35,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "WlanMon"
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/wlanmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
