@@ -4,3 +4,4 @@ dist/
 probe/
 *.spec
 app.ico
+version_info.txt

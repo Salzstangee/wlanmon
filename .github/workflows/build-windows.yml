@@ -11,6 +11,7 @@ permissions:
 
 env:
   APP: WlanMon
+  ABOUT: WlanMon - WLAN debugging for 802.1X networks
   SRC: wlanmon.pyw
 
 jobs:
@@ -171,7 +172,34 @@ jobs:
               os._exit(1)
           os._exit(0)
       - run: python ${{ env.SRC }} --write-ico app.ico
-      - run: pyinstaller --onefile --windowed --name ${{ env.APP }} --icon app.ico --hidden-import pystray._win32 ${{ env.SRC }}
+      - name: Write the version info of the exe      # without it security software sees an anonymous file
+        shell: python
+        run: |
+          import os, re
+          src, app = open(os.environ["SRC"], encoding="utf-8").read(), os.environ["APP"]
+          version, repo = (re.search(rf'^{k} = "([^"]+)"', src, re.M).group(1) for k in ("VERSION", "REPO"))
+          nums = tuple(([int(n) for n in version.split(".")] + [0] * 4)[:4])
+          fields = {"CompanyName": "Salzstangee", "ProductName": app, "FileDescription": os.environ["ABOUT"],
+                    "FileVersion": version, "ProductVersion": version, "InternalName": app,
+                    "OriginalFilename": app + ".exe", "LegalCopyright": "Copyright (c) 2026 Salzstangee, MIT License",
+                    "Comments": repo}
+          strings = ", ".join(f"StringStruct({k!r}, {v!r})" for k, v in fields.items())
+          with open("version_info.txt", "w", encoding="utf-8") as fh:
+              fh.write(f"VSVersionInfo(ffi=FixedFileInfo(filevers={nums}, prodvers={nums}, mask=0x3f, flags=0x0, "
+                       f"OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)), "
+                       f"kids=[StringFileInfo([StringTable('040904B0', [{strings}])]), "
+                       f"VarFileInfo([VarStruct('Translation', [0x0409, 1200])])])")
+      - run: pyinstaller --onefile --windowed --name ${{ env.APP }} --icon app.ico --version-file version_info.txt --hidden-import pystray._win32 ${{ env.SRC }}
+      - name: Check the version info of the exe
+        shell: python
+        run: |
+          import os, pefile, re
+          app = os.environ["APP"]
+          version = re.search(r'^VERSION = "([^"]+)"', open(os.environ["SRC"], encoding="utf-8").read(), re.M).group(1)
+          info = {k.decode(): v.decode() for group in pefile.PE(rf"dist\{app}.exe").FileInfo for part in group
+                  if part.Key == b"StringFileInfo" for table in part.StringTable for k, v in table.entries.items()}
+          assert info.get("ProductName") == app and info.get("FileVersion") == version, info
+          print(f"::notice::version info: {info['FileDescription']} {info['FileVersion']}, {info['CompanyName']}")
       - name: Smoke test the exe, also as restarted by an update
         shell: python
         run: |

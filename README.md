@@ -23,6 +23,19 @@ Download: [WlanMon.exe](https://github.com/Salzstangee/wlanmon/releases/latest/d
 | Settings | `~/.wlanmon_settings.json` |
 | Updates | *Help → Check for Updates* downloads the new exe and restarts in place |
 
+## What WlanMon does on a PC
+
+For IT departments and anyone whose security software asks. The exe is not signed yet; its SHA-256
+is on the [release page](https://github.com/Salzstangee/wlanmon/releases/latest).
+
+| | |
+|---|---|
+| On its own | reads WLAN status, scan results, event log, WLAN profiles (no Wi-Fi passwords) and certificates (no private keys); pings the gateway; asks github.com for a new version at startup, which can be switched off |
+| Only when asked | reconnects the WLAN; *Expert Mode* starts `WlanMon.exe --helper` through UAC, which records login frames (EAPOL) with Windows' own `pktmon`; *Update Now* downloads from github.com and replaces `WlanMon.exe` |
+| Files | `~/.wlanmon_settings.json`; recordings in a private folder under `C:\Windows\Temp`, deleted afterwards; being a single file, the exe unpacks to `%TEMP%\_MEI...` while it runs |
+| Registry | `HKCU\...\Run\WlanMon`, only with autostart on |
+| Listens on | `127.0.0.1:47310`, so that a second start brings up the first window; not reachable from outside |
+
 The screenshots show made-up data (`python tests/screenshot.py docs`).
 
 ## License
